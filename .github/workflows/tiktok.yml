@@ -24,7 +24,7 @@ jobs:
       - name: Uruchom skrypt TikTok
         env:
           # Zmień na secrets.NR, jeśli Twój sekret na GitHubie nazywa się nr
-          TIKTOK_PHONE: ${{ TIKTOK_PHONE }}
+          TIKTOK_PHONE: ${{ secrets.TIKTOK_PHONE }}
         run: node tiktok.mjs
 
       - name: Zapisz zrzut ekranu po wykonaniu
