@@ -1,0 +1,35 @@
+name: TikTok Automation
+
+on:
+  workflow_dispatch: # Uruchamianie ręczne z zakładki Actions
+
+jobs:
+  run-tiktok-flow:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Pobierz repozytorium
+        uses: actions/checkout@v4
+
+      - name: Skonfiguruj Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Zainstaluj Playwright i przeglądarkę Chromium
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+
+      - name: Uruchom skrypt TikTok
+        env:
+          TIKTOK_PHONE: ${{ secrets.TIKTOK_PHONE }}
+        run: node tiktok.mjs
+
+      - name: Zapisz zrzut ekranu w razie błędu
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: error-screenshot
+          path: error-screenshot.png
+          if-no-files-found: ignore
