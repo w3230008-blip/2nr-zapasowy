@@ -10,31 +10,37 @@ if (!phoneNumber) {
 (async () => {
   const browser = await chromium.launch({ headless: true });
   const context = await browser.newContext({
-    viewport: { width: 1280, height: 398 },
+    viewport: { width: 1280, height: 800 }, // większa wysokość, żeby wszystko było widać na screenie
     locale: 'pl-PL',
   });
 
   const page = await context.newPage();
 
+  // Logowanie statusu odpowiedzi API TikToka przy wysyłaniu kodu
+  page.on('response', (res) => {
+    if (res.url().includes('send_code') || res.url().includes('passport')) {
+      console.log('Odpowiedź API:', res.status(), res.url().split('?')[0]);
+    }
+  });
+
   try {
-    // 1. Przejście na stronę główną TikTok (PL)
     await page.goto('https://www.tiktok.com/pl-PL/', { waitUntil: 'domcontentloaded' });
 
-    // 2. Kliknięcie "Zarejestruj się"
-    const signUpBtn = page
+    // Zarejestruj się
+    await page
       .locator('xpath=//*[@id="loginModalContentContainer"]/div[3]/a/span')
       .or(page.getByText('Zarejestruj się', { exact: true }))
-      .first();
-    await signUpBtn.click();
+      .first()
+      .click();
 
-    // 3. Kliknięcie "Użyj numeru telefonu"
-    const usePhoneBtn = page
+    // Użyj numeru telefonu
+    await page
       .locator('xpath=//*[@id="loginContainer"]/div[2]/div/div/div[2]/div[1]/div[2]/div[2]/div')
       .or(page.getByText('Użyj numeru telefonu'))
-      .first();
-    await usePhoneBtn.click();
+      .first()
+      .click();
 
-    // 4. Pole: Miesiąc -> Luty (odczekanie 3s przed wypełnieniem)
+    // Miesiąc -> Luty
     await page.waitForTimeout(3000);
     await page
       .locator('xpath=//*[@id="loginContainer"]/div[3]/div/div[2]/div[1]/div[1]')
@@ -47,7 +53,7 @@ if (!phoneNumber) {
       .first()
       .click();
 
-    // 5. Pole: Dzień -> 17 (odczekanie 3s przed wypełnieniem)
+    // Dzień -> 17
     await page.waitForTimeout(3000);
     await page
       .locator('xpath=//*[@id="loginContainer"]/div[3]/div/div[2]/div[2]/div[1]')
@@ -56,7 +62,7 @@ if (!phoneNumber) {
       .click();
     await page.locator('#Day-options-item-16').click();
 
-    // 6. Pole: Rok -> 1989 (odczekanie 3s przed wypełnieniem)
+    // Rok -> 1989
     await page.waitForTimeout(3000);
     await page
       .locator('xpath=//*[@id="loginContainer"]/div[3]/div/div[2]/div[3]/div[1]')
@@ -69,30 +75,38 @@ if (!phoneNumber) {
       .first()
       .click();
 
-    // 7. Pole: Numer telefonu (odczekanie 3s przed wypełnieniem)
+    // Numer telefonu (oczyszczenie ze spacji, myślników i ewentualnego +48)
     await page.waitForTimeout(3000);
+    const cleanPhone = phoneNumber
+      .replace(/[\s-]/g, '')
+      .replace(/^\+?48(?=\d{9}$)/, '');
+
     const phoneInput = page
       .locator('xpath=//*[@id="loginContainer"]/div[3]/div/form/div[1]/div/div[2]/input')
       .or(page.getByPlaceholder('Numer telefonu'))
       .first();
     await phoneInput.click();
-    await phoneInput.fill(phoneNumber);
+    await phoneInput.fill(cleanPhone);
 
-    // 8. Kliknięcie "Wyślij kod"
-    await page
-      .locator('xpath=//*[@id="loginContainer"]/div[3]/div/form/div[3]/button/span')
-      .or(page.getByText('Wyślij kod', { exact: true }))
-      .first()
-      .click();
+    // Kliknięcie całego <button> zamiast <span> (sprawdzi, czy przycisk nie jest zablokowany)
+    const sendCodeBtn = page
+      .locator('xpath=//*[@id="loginContainer"]/div[3]/div/form/div[3]/button')
+      .or(page.getByRole('button', { name: 'Wyślij kod' }))
+      .first();
 
-    // Krótka pauza na przetworzenie żądania po kliknięciu
-    await page.waitForTimeout(3000);
-    console.log('Skrypt zakończył działanie pomyślnie.');
+    const isDisabled = await sendCodeBtn.isDisabled();
+    console.log('Czy przycisk "Wyślij kod" jest zablokowany?', isDisabled);
+
+    await sendCodeBtn.click({ timeout: 10000 });
+
+    // Odczekaj 5s, żeby zobaczyć reakcję strony (CAPTCHA / komunikat)
+    await page.waitForTimeout(5000);
+    console.log('Zakończono kroki.');
   } catch (error) {
-    console.error('Wystąpił błąd podczas wykonywania kroków:', error);
-    await page.screenshot({ path: 'error-screenshot.png', fullPage: true });
+    console.error('Wystąpił błąd:', error);
     process.exitCode = 1;
   } finally {
+    await page.screenshot({ path: 'result-screenshot.png', fullPage: true });
     await browser.close();
   }
 })();
