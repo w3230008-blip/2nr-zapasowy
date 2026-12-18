@@ -20,35 +20,37 @@ export default {
     const page = await context.newPage();
 
     try {
+      // Zablokuj zewnętrzny skrypt banera cookies zanim strona go załaduje
+      await page.route('**/*cookie-banner*', (route) => route.abort());
+
       await page.goto('https://www.tiktok.com/pl-PL/', { waitUntil: 'domcontentloaded' });
 
-      // 0. Zamknięcie niebieskiego banera cookies (UE/PL), jeśli się pojawi
-      const cookieBtn = page
-        .getByRole('button', { name: /Zezwól na wszystkie|Odrzuć opcjonalne/i })
-        .or(page.getByText(/Zezwól na wszystkie lokalizacje|Odrzuć opcjonalne pliki cookie/i))
-        .first();
+      // Ukryj baner CSS-em (zadziała nawet jeśli pojawi się z innego skryptu)
+      await page.addStyleTag({
+        content:
+          'tiktok-cookie-banner, .tiktok-cookie-banner { display: none !important; pointer-events: none !important; }',
+      });
 
-      try {
-        await cookieBtn.waitFor({ state: 'visible', timeout: 5000 });
-        await cookieBtn.click();
-        await page.waitForTimeout(1000);
-      } catch {
-        // Baner nie pojawił się — przechodzimy dalej
-      }
+      await page.waitForTimeout(1500);
+      await page.evaluate(() => {
+        document
+          .querySelectorAll('tiktok-cookie-banner, .tiktok-cookie-banner')
+          .forEach((el) => el.remove());
+      });
 
       // 1. Zarejestruj się
       await page
         .locator('xpath=//*[@id="loginModalContentContainer"]/div[3]/a/span')
         .or(page.getByText('Zarejestruj się', { exact: true }))
         .first()
-        .click();
+        .click({ timeout: 10000 });
 
       // 2. Użyj numeru telefonu
       await page
         .locator('xpath=//*[@id="loginContainer"]/div[2]/div/div/div[2]/div[1]/div[2]/div[2]/div')
         .or(page.getByText('Użyj numeru telefonu'))
         .first()
-        .click();
+        .click({ timeout: 10000 });
 
       // 3. Miesiąc -> Luty (3s)
       await page.waitForTimeout(3000);
