@@ -27,10 +27,10 @@ jobs:
           TIKTOK_PHONE: ${{ secrets.TIKTOK_PHONE }}
         run: node tiktok.mjs
 
-      - name: Zapisz zrzut ekranu po wykonaniu
+      - name: Zapisz zrzuty ekranu po wykonaniu
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: result-screenshot
-          path: result-screenshot.png
+          name: screenshots
+          path: '*.png'
           if-no-files-found: ignore
