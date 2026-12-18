@@ -34,6 +34,21 @@ async function clickFirstVisible(locator, ignoreInsideSiteUI = false, timeout = 
     return false;
 }
 
+async function isRewardedCountdownRunning(page) {
+    if (!page || page.isClosed()) return false;
+    for (const frame of page.frames()) {
+        try {
+            const text = await frame.evaluate(() => document.body?.innerText || '').catch(() => '');
+            if (/(nagroda za|pozostało|reward in|seconds? remaining)\s*:?\s*\d+/i.test(text)) {
+                return true;
+            }
+        } catch (_) {
+            // Ignoruj niedostępne ramki
+        }
+    }
+    return false;
+}
+
 async function dismissAdsAndConsent(page, hideFloatingAdsOnMain = false) {
     if (!page || page.isClosed()) return false;
     let closedAny = false;
@@ -46,7 +61,12 @@ async function dismissAdsAndConsent(page, hideFloatingAdsOnMain = false) {
         await sleep(500);
     }
 
-    // 2. Zamykanie nakładek reklamowych na stronie głównej i w ramkach iframe
+    // Jeśli trwa odliczanie do nagrody w reklamie Offerwall, nie zamykaj jej przedwcześnie
+    if (!hideFloatingAdsOnMain && await isRewardedCountdownRunning(page)) {
+        return false;
+    }
+
+    // 2. Zamykanie nakładek reklamowych na stronie i w ramkach iframe
     for (const frame of page.frames()) {
         try {
             const url = frame.url();
@@ -55,7 +75,7 @@ async function dismissAdsAndConsent(page, hideFloatingAdsOnMain = false) {
             const isMainFrame = frame === page.mainFrame();
 
             const adSpecificClose = frame.locator(
-                '#dismiss-button-element > div, #dismiss-button-element, #dismiss-button, [id^="dismiss-button"], [aria-label*="Zamknij reklam" i], [aria-label*="Close ad" i], [aria-label="Zamknij" i], [aria-label="Close" i], [aria-label*="Collapse" i], [aria-label*="Zwiń" i], .grippy-host'
+                '#dismiss-button-element > div, #dismiss-button-element, #dismiss-button, [id^="dismiss-button"], [aria-label*="Zamknij reklam" i], [aria-label*="Close ad" i], [aria-label="Zamknij" i], [aria-label="Close" i], [title*="Zamknij" i], [title*="Close" i], [aria-label*="Collapse" i], [aria-label*="Zwiń" i], .grippy-host'
             );
             if (await clickFirstVisible(adSpecificClose, isMainFrame)) {
                 console.log('[Runner] Zamknięto/zwinięto reklamę (przycisk zamknięcia)');
@@ -100,7 +120,6 @@ async function dismissAdsAndConsent(page, hideFloatingAdsOnMain = false) {
                 });
             }
 
-            // Ukryj też dowolne kontenery position: fixed zawierające reklamy Google/iframe (poza UI strony)
             document.querySelectorAll('div, ins, iframe, aside').forEach((el) => {
                 if (el.closest('.okno, .karta, header, form')) return;
                 const style = window.getComputedStyle(el);
@@ -150,12 +169,14 @@ async function hasBlockingAdOverlay(page) {
     return await page.evaluate(() => {
         const vw = window.innerWidth;
         const vh = window.innerHeight;
-        const candidates = document.querySelectorAll('ins.adsbygoogle, iframe[id^="google_ads"], iframe[id^="aswift"], div[id*="vignette"]');
+        const candidates = document.querySelectorAll(
+            'ins.adsbygoogle, iframe[id^="google_ads"], iframe[id^="aswift"], div[id*="vignette"], .fc-dialog-container, .fc-monetization-dialog-container'
+        );
         for (const el of candidates) {
             const style = window.getComputedStyle(el);
             if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) continue;
             const rect = el.getBoundingClientRect();
-            if (rect.width >= vw * 0.7 && rect.height >= vh * 0.6) {
+            if (rect.width >= vw * 0.5 && rect.height >= vh * 0.4) {
                 return true;
             }
         }
@@ -197,15 +218,6 @@ async function logPageTaskScripts(page, label) {
     if (!page || page.isClosed()) return;
     const scripts = await page.evaluate(async () => {
         const results = [];
-        const keywords = ['powrot', 'zadania', 'sprawdz', 'sendCode', 'zweryfikowany', 'visibilitychange'];
-
-        document.querySelectorAll('script:not([src])').forEach((s) => {
-            const txt = (s.textContent || '').trim();
-            if (keywords.some((k) => txt.includes(k))) {
-                results.push('[INLINE] ' + txt.replace(/\s+/g, ' ').slice(0, 1200));
-            }
-        });
-
         const origin = window.location.origin;
         const extScripts = Array.from(document.querySelectorAll('script[src]'))
             .map((s) => s.src)
@@ -214,10 +226,10 @@ async function logPageTaskScripts(page, label) {
         for (const src of extScripts) {
             try {
                 const txt = await fetch(src).then((r) => r.text());
-                const idx = txt.search(/BRAMKA_ZADANIA|akcja=|okno--zadania|visibilitychange/);
+                const idx = txt.search(/visibilitychange|akcja=sprawdz|okno--zadania|sendCode/);
                 if (idx !== -1) {
-                    const start = Math.max(0, idx - 200);
-                    results.push(`[EXT ${src}] ` + txt.slice(start, start + 2000).replace(/\s+/g, ' '));
+                    const start = Math.max(0, idx - 300);
+                    results.push(`[EXT ${src}] ` + txt.slice(start, start + 2500).replace(/\s+/g, ' '));
                 }
             } catch (_) {
                 // Ignoruj błędy pobrania
@@ -237,7 +249,6 @@ async function forceFocusOnMainPage(page) {
     if (!page || page.isClosed()) return;
 
     await page.bringToFront().catch(() => {});
-    // Kliknięcie w pusty narożnik strony (bez linków), żeby wymusić fokus X11/Chromium
     await page.mouse.click(8, 8).catch(() => {});
 
     const focusInfo = await page.evaluate(() => {
@@ -245,7 +256,7 @@ async function forceFocusOnMainPage(page) {
             Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
             Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
         } catch (_) {
-            // Jeśli przeglądarka blokuje nadpisanie, ignoruj
+            // Ignoruj jeśli przeglądarka blokuje
         }
 
         window.focus();
@@ -263,7 +274,32 @@ async function forceFocusOnMainPage(page) {
     console.log('[Runner] Wymuszono powrót fokusu na głównej karcie:', JSON.stringify(focusInfo));
 }
 
-async function handleAdVerificationPage(adPage, mainPage, timeout = 60000) {
+async function tryClickOfferwall(adPage) {
+    const offerwallSelectors = [
+        'button:has-text("Obejrzyj reklamę, aby odblokować")',
+        '[role="button"]:has-text("Obejrzyj reklamę, aby odblokować")',
+        'text=/Obejrzyj reklamę.*odblokować/i',
+        'button.fc-rewarded-ad-button',
+        'button:has(div.fc-list-item-text-container)',
+        'div.fc-list-item-text-container',
+        'button:has-text("Dostęp do całej")'
+    ].join(', ');
+
+    for (const frame of adPage.frames()) {
+        try {
+            const offerwallBtn = frame.locator(offerwallSelectors);
+            if (await clickFirstVisible(offerwallBtn, false, 1500)) {
+                console.log('[Runner] Kliknięto opcję Offerwall ("Obejrzyj reklamę, aby odblokować!")');
+                return true;
+            }
+        } catch (_) {
+            // Ignoruj ramki w trakcie ładowania
+        }
+    }
+    return false;
+}
+
+async function handleAdVerificationPage(adPage, mainPage, timeout = 90000) {
     const startedAt = Date.now();
     const deadline = startedAt + timeout;
     let lastOfferwallClick = 0;
@@ -285,26 +321,22 @@ async function handleAdVerificationPage(adPage, mainPage, timeout = 60000) {
             return;
         }
 
-        // 1. Zgody cookies i zamykanie reklamy
+        // 1. Okienko Google Offerwall ("Obejrzyj reklamę, aby odblokować!" / "Dostęp do całej...")
+        if (Date.now() - lastOfferwallClick > 3000) {
+            if (await tryClickOfferwall(adPage)) {
+                lastOfferwallClick = Date.now();
+                await sleep(1500);
+                continue;
+            }
+        }
+
+        // 2. Zgody cookies i zamykanie reklamy (po zakończeniu ewentualnego odliczania nagrody)
         if (await dismissAdsAndConsent(adPage, false)) {
             closedAdAt = Date.now();
             console.log('[Runner] Zamknięto reklamę — odczekuję przed powrotem...');
         }
 
-        // 2. Okienko Google Offerwall ("Dostęp do całej...")
-        if (Date.now() - lastOfferwallClick > 3000) {
-            const offerwallBtn = adPage.locator(
-                'button:has(div.fc-list-item-text-container), div.fc-list-item-text-container, button:has-text("Dostęp do całej")'
-            );
-            if (await clickFirstVisible(offerwallBtn, false)) {
-                console.log('[Runner] Kliknięto opcję "Dostęp do całej..." (uruchomienie reklamy)');
-                lastOfferwallClick = Date.now();
-                await sleep(1000);
-                continue;
-            }
-        }
-
-        // 3. Jeśli nadal wisi nakładka reklamowa (np. Vignette), NIE klikaj jeszcze #powrot
+        // 3. Jeśli nadal wisi nakładka reklamowa / okno Offerwall, NIE klikaj jeszcze #powrot
         if (await hasBlockingAdOverlay(adPage)) {
             await sleep(500);
             continue;
@@ -586,8 +618,8 @@ async function saveDiagnostics(diagPage, screenshotPath) {
             await page.waitForLoadState('domcontentloaded').catch(() => {});
         }
 
-        // 8. Przejście reklamy (zamknięcie reklamy -> odczekanie -> #powrot)
-        await handleAdVerificationPage(adPage, page, 60000);
+        // 8. Przejście reklamy (Offerwall -> reklama -> zamknięcie -> odczekanie -> #powrot)
+        await handleAdVerificationPage(adPage, page, 90000);
 
         // 9. Powrót na kartę z formularzem, zamknięcie reklam i wymuszenie fokusu
         if (!page.isClosed()) {
