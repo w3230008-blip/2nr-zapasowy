@@ -34,7 +34,7 @@ async function clickFirstVisible(locator, ignoreInsideSiteUI = false, timeout = 
     return false;
 }
 
-async function dismissAdsAndConsent(page, collapseAnchorAds = false) {
+async function dismissAdsAndConsent(page, hideFloatingAdsOnMain = false) {
     if (!page || page.isClosed()) return false;
     let closedAny = false;
 
@@ -75,21 +75,23 @@ async function dismissAdsAndConsent(page, collapseAnchorAds = false) {
         }
     }
 
-    // 3. Na głównej stronie bramki ukryj pływające banery kotwiczące/sticky (np. LatamVibe), jeśli zasłaniają formularz
-    if (collapseAnchorAds) {
+    // 3. Na głównej stronie bramki ukryj wszystkie pływające nakładki reklamowe (fixed / vignette / anchor)
+    if (hideFloatingAdsOnMain) {
         const hiddenCount = await page.evaluate(() => {
             let count = 0;
-            const selectors = [
+
+            const directSelectors = [
                 'ins.adsbygoogle[data-anchor-status]',
                 'ins.adsbygoogle[data-vignette-loaded]',
                 '.fc-ab-root',
                 '.fc-dialog-container',
                 '.google-auto-placed'
             ];
-            for (const sel of selectors) {
+            for (const sel of directSelectors) {
                 document.querySelectorAll(sel).forEach((el) => {
+                    if (el.closest('.okno, .karta, header, form')) return;
                     const style = window.getComputedStyle(el);
-                    if (style.position === 'fixed' || el.hasAttribute('data-anchor-status')) {
+                    if (style.position === 'fixed' || el.hasAttribute('data-anchor-status') || el.hasAttribute('data-vignette-loaded')) {
                         if (el.style.display !== 'none') {
                             el.style.setProperty('display', 'none', 'important');
                             count++;
@@ -97,20 +99,38 @@ async function dismissAdsAndConsent(page, collapseAnchorAds = false) {
                     }
                 });
             }
-            // Ukryj też pływające kontenery fixed od Google Ads / Offerwall chip (prawy róg)
-            document.querySelectorAll('div, ins, iframe').forEach((el) => {
+
+            // Ukryj też dowolne kontenery position: fixed zawierające reklamy Google/iframe (poza UI strony)
+            document.querySelectorAll('div, ins, iframe, aside').forEach((el) => {
                 if (el.closest('.okno, .karta, header, form')) return;
                 const style = window.getComputedStyle(el);
                 if (style.position !== 'fixed') return;
+
                 const id = (el.id || '').toLowerCase();
                 const cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
-                if (id.includes('google') || id.includes('aswift') || cls.includes('adsbygoogle') || cls.includes('fc-')) {
+                const src = (el.getAttribute('src') || '').toLowerCase();
+                const hasAdChild = Boolean(
+                    el.querySelector(
+                        'ins.adsbygoogle, iframe[id^="aswift"], iframe[id^="google_ads"], iframe[src*="doubleclick"], iframe[src*="googlesyndication"]'
+                    )
+                );
+
+                if (
+                    id.includes('google') ||
+                    id.includes('aswift') ||
+                    cls.includes('adsbygoogle') ||
+                    cls.includes('fc-') ||
+                    src.includes('doubleclick') ||
+                    src.includes('googlesyndication') ||
+                    hasAdChild
+                ) {
                     if (el.style.display !== 'none') {
                         el.style.setProperty('display', 'none', 'important');
                         count++;
                     }
                 }
             });
+
             return count;
         }).catch(() => 0);
 
@@ -143,12 +163,12 @@ async function hasBlockingAdOverlay(page) {
     }).catch(() => false);
 }
 
-async function waitForReady(page, selector, timeout = 15000, collapseAnchors = false) {
+async function waitForReady(page, selector, timeout = 15000, hideAds = false) {
     const deadline = Date.now() + timeout;
     const locator = page.locator(selector);
 
     while (Date.now() < deadline) {
-        await dismissAdsAndConsent(page, collapseAnchors);
+        await dismissAdsAndConsent(page, hideAds);
 
         const count = await locator.count().catch(() => 0);
         for (let i = 0; i < count; i++) {
@@ -175,20 +195,35 @@ async function isTaskModalUnlocked(mainPage) {
 
 async function logPageTaskScripts(page, label) {
     if (!page || page.isClosed()) return;
-    const scripts = await page.evaluate(() => {
+    const scripts = await page.evaluate(async () => {
         const results = [];
+        const keywords = ['powrot', 'zadania', 'sprawdz', 'sendCode', 'zweryfikowany', 'visibilitychange'];
+
         document.querySelectorAll('script:not([src])').forEach((s) => {
             const txt = (s.textContent || '').trim();
-            if (
-                txt.includes('powrot') ||
-                txt.includes('zadania') ||
-                txt.includes('sprawdz') ||
-                txt.includes('sendCode') ||
-                txt.includes('zweryfikowany')
-            ) {
-                results.push(txt.replace(/\s+/g, ' ').slice(0, 1200));
+            if (keywords.some((k) => txt.includes(k))) {
+                results.push('[INLINE] ' + txt.replace(/\s+/g, ' ').slice(0, 1200));
             }
         });
+
+        const origin = window.location.origin;
+        const extScripts = Array.from(document.querySelectorAll('script[src]'))
+            .map((s) => s.src)
+            .filter((src) => src.startsWith(origin));
+
+        for (const src of extScripts) {
+            try {
+                const txt = await fetch(src).then((r) => r.text());
+                const idx = txt.search(/BRAMKA_ZADANIA|akcja=|okno--zadania|visibilitychange/);
+                if (idx !== -1) {
+                    const start = Math.max(0, idx - 200);
+                    results.push(`[EXT ${src}] ` + txt.slice(start, start + 2000).replace(/\s+/g, ' '));
+                }
+            } catch (_) {
+                // Ignoruj błędy pobrania
+            }
+        }
+
         return results;
     }).catch(() => []);
 
@@ -196,6 +231,36 @@ async function logPageTaskScripts(page, label) {
         console.log(`[DEBUG-JS ${label}] Znaleziono ${scripts.length} skrypt(y):`);
         scripts.forEach((s, idx) => console.log(`[DEBUG-JS ${label} #${idx + 1}] ${s}`));
     }
+}
+
+async function forceFocusOnMainPage(page) {
+    if (!page || page.isClosed()) return;
+
+    await page.bringToFront().catch(() => {});
+    // Kliknięcie w pusty narożnik strony (bez linków), żeby wymusić fokus X11/Chromium
+    await page.mouse.click(8, 8).catch(() => {});
+
+    const focusInfo = await page.evaluate(() => {
+        try {
+            Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+            Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+        } catch (_) {
+            // Jeśli przeglądarka blokuje nadpisanie, ignoruj
+        }
+
+        window.focus();
+        window.dispatchEvent(new Event('focus'));
+        document.dispatchEvent(new Event('visibilitychange'));
+        window.dispatchEvent(new Event('pageshow'));
+
+        return {
+            hasFocus: document.hasFocus(),
+            hidden: document.hidden,
+            visibilityState: document.visibilityState
+        };
+    }).catch(() => null);
+
+    console.log('[Runner] Wymuszono powrót fokusu na głównej karcie:', JSON.stringify(focusInfo));
 }
 
 async function handleAdVerificationPage(adPage, mainPage, timeout = 60000) {
@@ -208,7 +273,6 @@ async function handleAdVerificationPage(adPage, mainPage, timeout = 60000) {
     console.log('[Runner] Oczekiwanie na przejście weryfikacji reklamowej...');
 
     await adPage.waitForLoadState('load', { timeout: 5000 }).catch(() => {});
-    await logPageTaskScripts(adPage, 'reklama.php');
 
     while (Date.now() < deadline) {
         if (adPage.isClosed()) {
@@ -407,7 +471,6 @@ async function saveDiagnostics(diagPage, screenshotPath) {
 
     let initialPageLoaded = false;
 
-    // Logowanie zapytań do domeny mojabramka.pl wraz z Location przy przekierowaniach 301/302
     context.on('response', async (res) => {
         try {
             const rawUrl = res.url();
@@ -526,9 +589,11 @@ async function saveDiagnostics(diagPage, screenshotPath) {
         // 8. Przejście reklamy (zamknięcie reklamy -> odczekanie -> #powrot)
         await handleAdVerificationPage(adPage, page, 60000);
 
-        // 9. Powrót na kartę z formularzem, zamknięcie reklam na bramce i czekanie na wysyłkę
+        // 9. Powrót na kartę z formularzem, zamknięcie reklam i wymuszenie fokusu
         if (!page.isClosed()) {
-            await page.bringToFront().catch(() => {});
+            await dismissAdsAndConsent(page, true);
+            await forceFocusOnMainPage(page);
+            await sleep(500);
             await dismissAdsAndConsent(page, true);
         }
 
