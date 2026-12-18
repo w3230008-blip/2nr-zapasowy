@@ -36,12 +36,12 @@ jobs:
         if: always()
         run: ls -la *.png || true
 
-      - name: Wyślij screenshoty przy wystąpieniu błędów
+      - name: Wyślij nagrania i zrzuty ekranu
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: zrzuty-ekranu-bledow
+          name: playwright-debug
           path: |
-            blad-strony.png
-            index2.png
+            videos/*.webm
+            index2*.png
           if-no-files-found: ignore
