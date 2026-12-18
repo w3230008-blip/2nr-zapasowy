@@ -1,0 +1,10 @@
+{
+  "name": "tiktok-cf-worker",
+  "private": true,
+  "dependencies": {
+    "@cloudflare/playwright": "^1.3.0"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
