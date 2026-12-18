@@ -34,7 +34,7 @@ async function clickFirstVisible(locator, ignoreInsideSiteUI = false, timeout = 
     return false;
 }
 
-async function dismissAdsAndConsent(page) {
+async function dismissAdsAndConsent(page, collapseAnchorAds = false) {
     if (!page || page.isClosed()) return false;
     let closedAny = false;
 
@@ -46,7 +46,7 @@ async function dismissAdsAndConsent(page) {
         await sleep(500);
     }
 
-    // 2. Reklamy z przyciskiem zamknięcia (na stronie głównej i w ramkach iframe)
+    // 2. Zamykanie nakładek reklamowych na stronie głównej i w ramkach iframe
     for (const frame of page.frames()) {
         try {
             const url = frame.url();
@@ -55,10 +55,10 @@ async function dismissAdsAndConsent(page) {
             const isMainFrame = frame === page.mainFrame();
 
             const adSpecificClose = frame.locator(
-                '#dismiss-button-element > div, #dismiss-button-element, #dismiss-button, [id^="dismiss-button"], [aria-label*="Zamknij reklam" i], [aria-label*="Close ad" i], [aria-label="Zamknij" i], [aria-label="Close" i]'
+                '#dismiss-button-element > div, #dismiss-button-element, #dismiss-button, [id^="dismiss-button"], [aria-label*="Zamknij reklam" i], [aria-label*="Close ad" i], [aria-label="Zamknij" i], [aria-label="Close" i], [aria-label*="Collapse" i], [aria-label*="Zwiń" i], .grippy-host'
             );
             if (await clickFirstVisible(adSpecificClose, isMainFrame)) {
-                console.log('[Runner] Zamknięto reklamę (przycisk zamknięcia)');
+                console.log('[Runner] Zamknięto/zwinięto reklamę (przycisk zamknięcia)');
                 closedAny = true;
                 await sleep(300);
                 continue;
@@ -72,6 +72,51 @@ async function dismissAdsAndConsent(page) {
             }
         } catch (_) {
             // Ignoruj ramki, które zniknęły w trakcie sprawdzania
+        }
+    }
+
+    // 3. Na głównej stronie bramki ukryj pływające banery kotwiczące/sticky (np. LatamVibe), jeśli zasłaniają formularz
+    if (collapseAnchorAds) {
+        const hiddenCount = await page.evaluate(() => {
+            let count = 0;
+            const selectors = [
+                'ins.adsbygoogle[data-anchor-status]',
+                'ins.adsbygoogle[data-vignette-loaded]',
+                '.fc-ab-root',
+                '.fc-dialog-container',
+                '.google-auto-placed'
+            ];
+            for (const sel of selectors) {
+                document.querySelectorAll(sel).forEach((el) => {
+                    const style = window.getComputedStyle(el);
+                    if (style.position === 'fixed' || el.hasAttribute('data-anchor-status')) {
+                        if (el.style.display !== 'none') {
+                            el.style.setProperty('display', 'none', 'important');
+                            count++;
+                        }
+                    }
+                });
+            }
+            // Ukryj też pływające kontenery fixed od Google Ads / Offerwall chip (prawy róg)
+            document.querySelectorAll('div, ins, iframe').forEach((el) => {
+                if (el.closest('.okno, .karta, header, form')) return;
+                const style = window.getComputedStyle(el);
+                if (style.position !== 'fixed') return;
+                const id = (el.id || '').toLowerCase();
+                const cls = (typeof el.className === 'string' ? el.className : '').toLowerCase();
+                if (id.includes('google') || id.includes('aswift') || cls.includes('adsbygoogle') || cls.includes('fc-')) {
+                    if (el.style.display !== 'none') {
+                        el.style.setProperty('display', 'none', 'important');
+                        count++;
+                    }
+                }
+            });
+            return count;
+        }).catch(() => 0);
+
+        if (hiddenCount > 0) {
+            console.log(`[Runner] Ukryto zasłaniające nakładki reklamowe na bramce (${hiddenCount})`);
+            closedAny = true;
         }
     }
 
@@ -98,12 +143,12 @@ async function hasBlockingAdOverlay(page) {
     }).catch(() => false);
 }
 
-async function waitForReady(page, selector, timeout = 15000) {
+async function waitForReady(page, selector, timeout = 15000, collapseAnchors = false) {
     const deadline = Date.now() + timeout;
     const locator = page.locator(selector);
 
     while (Date.now() < deadline) {
-        await dismissAdsAndConsent(page);
+        await dismissAdsAndConsent(page, collapseAnchors);
 
         const count = await locator.count().catch(() => 0);
         for (let i = 0; i < count; i++) {
@@ -128,6 +173,31 @@ async function isTaskModalUnlocked(mainPage) {
     return await mainPage.locator('#ocena-forma').isVisible().catch(() => false);
 }
 
+async function logPageTaskScripts(page, label) {
+    if (!page || page.isClosed()) return;
+    const scripts = await page.evaluate(() => {
+        const results = [];
+        document.querySelectorAll('script:not([src])').forEach((s) => {
+            const txt = (s.textContent || '').trim();
+            if (
+                txt.includes('powrot') ||
+                txt.includes('zadania') ||
+                txt.includes('sprawdz') ||
+                txt.includes('sendCode') ||
+                txt.includes('zweryfikowany')
+            ) {
+                results.push(txt.replace(/\s+/g, ' ').slice(0, 1200));
+            }
+        });
+        return results;
+    }).catch(() => []);
+
+    if (scripts.length > 0) {
+        console.log(`[DEBUG-JS ${label}] Znaleziono ${scripts.length} skrypt(y):`);
+        scripts.forEach((s, idx) => console.log(`[DEBUG-JS ${label} #${idx + 1}] ${s}`));
+    }
+}
+
 async function handleAdVerificationPage(adPage, mainPage, timeout = 60000) {
     const startedAt = Date.now();
     const deadline = startedAt + timeout;
@@ -138,6 +208,7 @@ async function handleAdVerificationPage(adPage, mainPage, timeout = 60000) {
     console.log('[Runner] Oczekiwanie na przejście weryfikacji reklamowej...');
 
     await adPage.waitForLoadState('load', { timeout: 5000 }).catch(() => {});
+    await logPageTaskScripts(adPage, 'reklama.php');
 
     while (Date.now() < deadline) {
         if (adPage.isClosed()) {
@@ -145,14 +216,13 @@ async function handleAdVerificationPage(adPage, mainPage, timeout = 60000) {
             return;
         }
 
-        // Jeśli główna karta już się odblokowała sama, możemy kończyć
         if (adPage !== mainPage && Date.now() - startedAt > 5000 && await isTaskModalUnlocked(mainPage)) {
             console.log('[Runner] Okno zadań na głównej karcie odblokowało się automatycznie.');
             return;
         }
 
         // 1. Zgody cookies i zamykanie reklamy
-        if (await dismissAdsAndConsent(adPage)) {
+        if (await dismissAdsAndConsent(adPage, false)) {
             closedAdAt = Date.now();
             console.log('[Runner] Zamknięto reklamę — odczekuję przed powrotem...');
         }
@@ -216,12 +286,12 @@ async function handleAdVerificationPage(adPage, mainPage, timeout = 60000) {
                     await sleep(DELAY);
                     return;
                 }
-                if (await dismissAdsAndConsent(adPage)) {
+                if (await dismissAdsAndConsent(adPage, false)) {
                     closedAdAfterPowrot = true;
                     closedAdAt = Date.now();
                     console.log('[Runner] Zamknięto reklamę po kliknięciu #powrot — odczekuję i sprawdzam powrót...');
                     await sleep(3000);
-                    break; // Wróć do głównej pętli, żeby po zamknięciu reklamy kliknąć #powrot ponownie jeśli karta nadal otwarta
+                    break;
                 }
                 await sleep(400);
             }
@@ -242,7 +312,7 @@ async function submitOptionalRating(page) {
 
     const ratingForm = page.locator('#ocena-forma');
     try {
-        await ratingForm.waitFor({ state: 'visible', timeout: 3000 });
+        await ratingForm.waitFor({ state: 'visible', timeout: 2500 });
     } catch (_) {
         return false;
     }
@@ -266,6 +336,8 @@ async function saveDiagnostics(diagPage, screenshotPath) {
     if (!diagPage || diagPage.isClosed()) return;
 
     await diagPage.waitForLoadState('domcontentloaded').catch(() => {});
+    await dismissAdsAndConsent(diagPage, true);
+
     const url = diagPage.url();
     const bodyText = await diagPage.evaluate(() => document.body?.innerText?.slice(0, 1500) || '').catch(() => '');
 
@@ -333,7 +405,9 @@ async function saveDiagnostics(diagPage, screenshotPath) {
         }
     });
 
-    // Logowanie WYŁĄCZNIE zapytań do domeny mojabramka.pl (bez spamu Google Analytics/Ads)
+    let initialPageLoaded = false;
+
+    // Logowanie zapytań do domeny mojabramka.pl wraz z Location przy przekierowaniach 301/302
     context.on('response', async (res) => {
         try {
             const rawUrl = res.url();
@@ -341,15 +415,22 @@ async function saveDiagnostics(diagPage, screenshotPath) {
             if (!parsed.hostname.endsWith('mojabramka.pl')) return;
 
             const type = res.request().resourceType();
-            if (!['fetch', 'xhr', 'document'].includes(type) && !parsed.pathname.endsWith('.php')) return;
-            if (rawUrl === 'https://mojabramka.pl/' || rawUrl === 'https://www.mojabramka.pl/') return;
+            if (!['fetch', 'xhr', 'document', 'other'].includes(type) && !parsed.pathname.endsWith('.php')) return;
+            if (!initialPageLoaded && (rawUrl === 'https://mojabramka.pl/' || rawUrl === 'https://www.mojabramka.pl/')) {
+                initialPageLoaded = true;
+                return;
+            }
 
+            const status = res.status();
+            const location = res.headers()['location'] || '';
             let snippet = '';
             if (['fetch', 'xhr'].includes(type) || parsed.pathname.includes('api')) {
                 const text = await res.text().catch(() => '');
                 snippet = text.replace(/\s+/g, ' ').trim().slice(0, 400);
             }
-            console.log(`[NET] ${res.status()} (${type}) ${rawUrl}${snippet ? ' -> ' + snippet : ''}`);
+            console.log(
+                `[NET] ${status} (${type}) ${rawUrl}${location ? ' [Location: ' + location + ']' : ''}${snippet ? ' -> ' + snippet : ''}`
+            );
         } catch (_) {
             // Ignoruj niepoprawne URL lub zamknięte strony
         }
@@ -386,43 +467,46 @@ async function saveDiagnostics(diagPage, screenshotPath) {
         await page.goto(targetUrl, { waitUntil: 'domcontentloaded' });
 
         await sleep(DELAY);
-        await dismissAdsAndConsent(page);
+        await dismissAdsAndConsent(page, true);
+        await logPageTaskScripts(page, 'glowna');
 
         // 2. Wpisanie wiadomości
-        const msgInput = await waitForReady(page, '#wiadomosc');
+        const msgInput = await waitForReady(page, '#wiadomosc', 15000, true);
         await msgInput.fill(messageText);
         console.log('[Runner] Wpisano treść wiadomości');
         await sleep(DELAY);
 
         // 3. Wpisanie odbiorcy
         console.log(`[Runner] Wpisuję numer odbiorcy (${phone.length} cyfr)...`);
-        const recipientInput = await waitForReady(page, '#odbiorca');
+        const recipientInput = await waitForReady(page, '#odbiorca', 15000, true);
         await recipientInput.fill(phone);
         console.log('[Runner] Wpisano numer odbiorcy');
         await sleep(DELAY);
 
         // 4. Wpisanie nadawcy
-        const senderInput = await waitForReady(page, '#nadawca');
+        const senderInput = await waitForReady(page, '#nadawca', 15000, true);
         await senderInput.fill(senderPhone);
         console.log(`[Runner] Wpisano numer nadawcy: ${senderPhone}`);
         await sleep(DELAY);
 
         // 5. Kliknięcie w przycisk wysłania
-        const sendCodeBtn = await waitForReady(page, '#sendCode');
+        const sendCodeBtn = await waitForReady(page, '#sendCode', 15000, true);
         await sendCodeBtn.click();
         console.log('[Runner] Kliknięto przycisk #sendCode');
         await sleep(DELAY);
 
         // 6. Oczekiwanie na okno zadań
         console.log('[Runner] Oczekiwanie na okno zadań...');
-        await waitForReady(page, 'div.okno.okno--zadania, #zadania-rotacyjne, #zadania-lista');
+        await waitForReady(page, 'div.okno.okno--zadania, #zadania-rotacyjne, #zadania-lista', 15000, true);
         await sleep(DELAY);
 
         // 7. Znalezienie i kliknięcie przycisku "Obejrzyj reklamę" / "Oglądaj"
         console.log('[Runner] Szukanie przycisku "Obejrzyj reklamę"...');
         const watchBtn = await waitForReady(
             page,
-            '#zadania-rotacyjne button:has-text("Obejrzyj reklamę"), #zadania-lista button:has-text("Obejrzyj reklamę"), button.zadanie:has-text("Obejrzyj reklamę"), button.zadanie:has-text("Oglądaj")'
+            '#zadania-rotacyjne button:has-text("Obejrzyj reklamę"), #zadania-lista button:has-text("Obejrzyj reklamę"), button.zadanie:has-text("Obejrzyj reklamę"), button.zadanie:has-text("Oglądaj")',
+            15000,
+            true
         );
 
         const popupPromise = context.waitForEvent('page', { timeout: 8000 }).catch(() => null);
@@ -442,9 +526,10 @@ async function saveDiagnostics(diagPage, screenshotPath) {
         // 8. Przejście reklamy (zamknięcie reklamy -> odczekanie -> #powrot)
         await handleAdVerificationPage(adPage, page, 60000);
 
-        // 9. Powrót na kartę z formularzem i odczekanie do 15 s na odblokowanie/wysłanie
+        // 9. Powrót na kartę z formularzem, zamknięcie reklam na bramce i czekanie na wysyłkę
         if (!page.isClosed()) {
             await page.bringToFront().catch(() => {});
+            await dismissAdsAndConsent(page, true);
         }
 
         console.log('[Runner] Oczekiwanie na odblokowanie i wysyłkę po powrocie...');
@@ -458,7 +543,7 @@ async function saveDiagnostics(diagPage, screenshotPath) {
             if (adPage && !adPage.isClosed() && adPage !== page) candidatePages.push(adPage);
 
             for (const candidate of candidatePages) {
-                await dismissAdsAndConsent(candidate);
+                await dismissAdsAndConsent(candidate, candidate === page);
 
                 if (await submitOptionalRating(candidate)) {
                     confirmed = true;
