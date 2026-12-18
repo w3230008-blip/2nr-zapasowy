@@ -74,48 +74,38 @@ if (!phoneNumber) {
       .first()
       .click();
 
-    // 6. Kierunkowy kraju -> PL +48 oraz Numer telefonu (odczekanie 3s)
+    // 6. Kierunkowy kraju -> PL +48 (odczekanie 3s)
     await page.waitForTimeout(3000);
 
-    const countrySelector = page
-      .locator('xpath=//*[@id="loginContainer"]/div[3]/div/form/div[1]/div/div[1]')
+    const countryTrigger = page
+      .locator('xpath=//*[@id="loginContainer"]/div[3]/div/form/div[1]/div/div[1]/div/span')
+      .or(page.locator('#loginContainer form').getByText(/^[A-Z]{2}\s*\+\d+/))
       .first();
 
-    const currentCode = await countrySelector.innerText();
-    console.log('Aktualny kierunkowy:', currentCode.replace(/\s+/g, ' ').trim());
+    const currentCode = await countryTrigger.innerText();
+    console.log('Kierunkowy przed zmianą:', currentCode.replace(/\s+/g, ' ').trim());
 
     if (!currentCode.includes('+48')) {
-      await countrySelector.click();
-      await page.waitForTimeout(1000);
+      await countryTrigger.click();
 
-      // Jeśli lista krajów ma własne pole wyszukiwania wewnątrz modala, wpisz 48
-      const countrySearch = page
-        .locator('#loginContainer input:not([placeholder="Numer telefonu"])')
+      const searchInput = page.locator('#login-phone-search');
+      await searchInput.waitFor({ state: 'visible', timeout: 5000 });
+      await searchInput.fill('pola');
+
+      const polandOption = page
+        .locator('#PL-48 > span')
+        .or(page.locator('#PL-48'))
+        .or(page.getByText('Poland +48', { exact: true }))
         .first();
-      if (await countrySearch.isVisible().catch(() => false)) {
-        await countrySearch.fill('48');
-        await page.waitForTimeout(500);
-      }
+      await polandOption.waitFor({ state: 'visible', timeout: 5000 });
+      await polandOption.click();
 
-      const polandInModal = page
-        .locator('#loginContainer')
-        .getByText(/Pol(ska|and)|\+48/i)
-        .first();
-
-      if (await polandInModal.isVisible().catch(() => false)) {
-        await polandInModal.scrollIntoViewIfNeeded();
-        await polandInModal.click();
-      } else {
-        const polandGlobal = page
-          .getByText('Polska', { exact: true })
-          .or(page.getByText('Poland', { exact: true }))
-          .or(page.getByText('+48', { exact: true }))
-          .first();
-        await polandGlobal.scrollIntoViewIfNeeded();
-        await polandGlobal.click();
-      }
+      await page.waitForTimeout(500);
+      const afterCode = await countryTrigger.innerText();
+      console.log('Kierunkowy po zmianie:', afterCode.replace(/\s+/g, ' ').trim());
     }
 
+    // 7. Numer telefonu
     const cleanPhone = phoneNumber
       .replace(/[\s-]/g, '')
       .replace(/^\+?48(?=\d{9}$)/, '');
@@ -127,7 +117,7 @@ if (!phoneNumber) {
     await phoneInput.click();
     await phoneInput.fill(cleanPhone);
 
-    // 7. Kliknięcie "Wyślij kod"
+    // 8. Kliknięcie "Wyślij kod"
     const sendCodeBtn = page
       .locator('xpath=//*[@id="loginContainer"]/div[3]/div/form/div[3]/button')
       .or(page.getByRole('button', { name: 'Wyślij kod' }))
