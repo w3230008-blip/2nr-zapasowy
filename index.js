@@ -168,9 +168,9 @@ async function submitOptionalRating(page) {
     console.log('[Runner] Uruchamianie skryptu mojabramka.pl...');
 
     // 1. Pobranie i walidacja numeru telefonu z sekretów
-    const phone = normalizePolishPhone(process.env.PHONE_NUMBER);
+    const phone = normalizePolishPhone(process.env.TIKTOK_PHONE);
     if (!phone) {
-        console.error('BŁĄD: BRAK NUMERU TELEFONU W SEKRETACH (PHONE_NUMBER)!');
+        console.error('BŁĄD: BRAK NUMERU TELEFONU W SEKRETACH (TIKTOK_PHONE)!');
         process.exit(1);
     }
 
