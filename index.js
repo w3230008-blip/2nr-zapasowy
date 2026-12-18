@@ -28,14 +28,14 @@ async function clickFirstVisible(locator, ignoreInsideSiteUI = false, timeout = 
             await el.click({ timeout });
             return true;
         } catch (_) {
-            // Ignoruj elementy odłączone lub chwilowo nieklikalne (np. podczas odliczania reklamy)
+            // Ignoruj elementy odłączone lub chwilowo nieklikalne
         }
     }
     return false;
 }
 
 async function dismissAdsAndConsent(page) {
-    if (page.isClosed()) return false;
+    if (!page || page.isClosed()) return false;
     let closedAny = false;
 
     // 1. Okienko zgody ("Zgadzam się")
@@ -99,15 +99,25 @@ async function waitForReady(page, selector, timeout = 15000) {
     throw new Error(`Przekroczono czas oczekiwania (${timeout} ms) na element: ${selector}`);
 }
 
-async function handleAdVerificationPage(adPage, timeout = 60000) {
-    const deadline = Date.now() + timeout;
+async function isTaskModalUnlocked(mainPage) {
+    if (!mainPage || mainPage.isClosed()) return false;
+    const modal = mainPage.locator('div.okno.okno--zadania');
+    const isModalVisible = await modal.isVisible().catch(() => false);
+    if (!isModalVisible) return true;
+
+    const ratingVisible = await mainPage.locator('#ocena-forma').isVisible().catch(() => false);
+    return ratingVisible;
+}
+
+async function handleAdVerificationPage(adPage, mainPage, timeout = 60000) {
+    const startedAt = Date.now();
+    const deadline = startedAt + timeout;
     let lastOfferwallClick = 0;
+    let loggedCountdownDone = false;
 
     console.log('[Runner] Oczekiwanie na przejście weryfikacji reklamowej...');
 
-    // Daj chwilę na załadowanie zewnętrznych skryptów reklamowych (np. Offerwall)
     await adPage.waitForLoadState('load', { timeout: 5000 }).catch(() => {});
-    await sleep(DELAY);
 
     while (Date.now() < deadline) {
         if (adPage.isClosed()) {
@@ -115,10 +125,16 @@ async function handleAdVerificationPage(adPage, timeout = 60000) {
             return;
         }
 
-        // 1. Zgody cookies i zamykanie reklamy
+        // Jeśli główna karta już się odblokowała sama, możemy kończyć
+        if (adPage !== mainPage && Date.now() - startedAt > 5000 && await isTaskModalUnlocked(mainPage)) {
+            console.log('[Runner] Okno zadań na głównej karcie odblokowało się automatycznie.');
+            return;
+        }
+
+        // 1. Zgody cookies i zamykanie reklam (w tym Vignette)
         await dismissAdsAndConsent(adPage);
 
-        // 2. Najpierw sprawdź okienko Google Offerwall ("Dostęp do całej...")
+        // 2. Okienko Google Offerwall ("Dostęp do całej...")
         if (Date.now() - lastOfferwallClick > 3000) {
             const offerwallBtn = adPage.locator(
                 'button:has(div.fc-list-item-text-container), div.fc-list-item-text-container, button:has-text("Dostęp do całej")'
@@ -131,34 +147,55 @@ async function handleAdVerificationPage(adPage, timeout = 60000) {
             }
         }
 
-        // 3. Przycisk powrotu po zaliczeniu reklamy
+        // 3. Sprawdź czy trwa jeszcze odliczanie "Poczekaj X s" na reklama.php
+        const adText = await adPage.evaluate(() => document.body?.innerText || '').catch(() => '');
+        const countdownMatch = adText.match(/Poczekaj\s+(\d+)\s*s/i);
+        const elapsed = Date.now() - startedAt;
+
+        if (countdownMatch && elapsed < 12000) {
+            // Jeszcze trwa odliczanie — nie klikaj #powrot przedwcześnie
+            await sleep(500);
+            continue;
+        }
+
+        if (!loggedCountdownDone) {
+            loggedCountdownDone = true;
+            console.log('[Runner] Odliczanie na karcie reklamy zakończone. Tekst:', adText.replace(/\s+/g, ' ').trim().slice(0, 220));
+        }
+
+        // 4. Kliknięcie przycisku powrotu (#powrot)
         const returnBtn = adPage.locator('#powrot, button:has-text("Wróć do bramki SMS"), a:has-text("Wróć do bramki SMS")');
         if (await clickFirstVisible(returnBtn, false)) {
             console.log('[Runner] Kliknięto przycisk "Wróć do bramki SMS" (#powrot)');
 
-            // Czekaj aż strona faktycznie opuści reklama.php lub karta zostanie zamknięta
-            await Promise.race([
-                adPage.waitForURL((url) => !url.toString().includes('reklama.php'), { timeout: 15000 }).catch(() => {}),
-                adPage.waitForEvent('close', { timeout: 15000 }).catch(() => {})
-            ]);
-
-            if (!adPage.isClosed()) {
-                await adPage.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
-                await adPage.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
+            // Po kliknięciu #powrot może wyskoczyć Google Vignette — zamykaj je w pętli!
+            const navDeadline = Date.now() + 15000;
+            while (Date.now() < navDeadline) {
+                if (adPage.isClosed()) {
+                    console.log('[Runner] Karta z reklamą zamknęła się po kliknięciu #powrot');
+                    return;
+                }
+                if (!adPage.url().includes('reklama.php')) {
+                    console.log('[Runner] Przekierowano z reklama.php na:', adPage.url());
+                    await adPage.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
+                    await sleep(DELAY);
+                    return;
+                }
+                await dismissAdsAndConsent(adPage);
+                await sleep(400);
             }
 
-            await sleep(DELAY);
             return;
         }
 
         await sleep(500);
     }
 
-    throw new Error(`Przekroczono czas oczekiwania (${timeout} ms) na przycisk #powrot na stronie reklamy.`);
+    throw new Error(`Przekroczono czas oczekiwania (${timeout} ms) na zakończenie weryfikacji reklamy.`);
 }
 
 async function submitOptionalRating(page) {
-    if (page.isClosed()) return false;
+    if (!page || page.isClosed()) return false;
 
     const ratingForm = page.locator('#ocena-forma');
     try {
@@ -213,7 +250,6 @@ async function saveDiagnostics(diagPage, screenshotPath) {
 (async () => {
     console.log('[Runner] Uruchamianie skryptu mojabramka.pl...');
 
-    // 1. Pobranie i walidacja numeru telefonu z sekretów
     const phone = normalizePolishPhone(process.env.TIKTOK_PHONE);
     if (!phone) {
         console.error('BŁĄD: BRAK NUMERU TELEFONU W SEKRETACH (TIKTOK_PHONE)!');
@@ -324,7 +360,6 @@ async function saveDiagnostics(diagPage, screenshotPath) {
             '#zadania-rotacyjne button:has-text("Obejrzyj reklamę"), #zadania-lista button:has-text("Obejrzyj reklamę"), button.zadanie:has-text("Obejrzyj reklamę"), button.zadanie:has-text("Oglądaj")'
         );
 
-        // Obsługa zarówno nowej karty (popup), jak i przejścia w bieżącej karcie
         const popupPromise = context.waitForEvent('page', { timeout: 8000 }).catch(() => null);
         await watchBtn.click();
         console.log('[Runner] Kliknięto przycisk "Obejrzyj reklamę"');
@@ -339,13 +374,18 @@ async function saveDiagnostics(diagPage, screenshotPath) {
             await page.waitForLoadState('domcontentloaded').catch(() => {});
         }
 
-        // 8. Przejście reklamy (Offerwall -> Reklama -> #powrot)
-        await handleAdVerificationPage(adPage, 60000);
+        // 8. Przejście reklamy (odczekanie 5s / Offerwall -> #powrot + zamknięcie Vignette)
+        await handleAdVerificationPage(adPage, page, 60000);
 
-        // 9. Powrót na stronę główną i weryfikacja rezultatu
+        // 9. Powrót na kartę z formularzem (wywołanie focus/visibilitychange)
+        if (!page.isClosed()) {
+            await page.bringToFront().catch(() => {});
+            await sleep(2000);
+        }
+
         const candidatePages = [];
-        if (adPage && !adPage.isClosed()) candidatePages.push(adPage);
-        if (!page.isClosed() && page !== adPage) candidatePages.push(page);
+        if (!page.isClosed()) candidatePages.push(page);
+        if (adPage && !adPage.isClosed() && adPage !== page) candidatePages.push(adPage);
 
         let rated = false;
         let activePage = candidatePages[0] || page;
@@ -361,14 +401,15 @@ async function saveDiagnostics(diagPage, screenshotPath) {
 
         if (!rated) {
             console.warn('[Runner] Formularz oceny (#ocena-forma) nie pojawił się na żadnej karcie.');
+            const modalStillOpen = await page.locator('div.okno.okno--zadania').isVisible().catch(() => false);
             const bodyLower = await activePage.evaluate(() => (document.body?.innerText || '').toLowerCase()).catch(() => '');
-            const looksSent = bodyLower.includes('wysłan') || bodyLower.includes('wiadomość została');
+            const looksSent = !modalStillOpen || bodyLower.includes('wysłan') || bodyLower.includes('wiadomość została');
 
             if (!looksSent) {
-                console.error('[Runner] Brak potwierdzenia wysyłki SMS po powrocie z reklamy.');
+                console.error('[Runner] Brak potwierdzenia wysyłki SMS po powrocie z reklamy (okno zadań nadal otwarte).');
                 await saveDiagnostics(activePage, screenshotPath);
-                if (activePage !== page && !page.isClosed()) {
-                    await saveDiagnostics(page, path.resolve(__dirname, 'index2-main.png'));
+                if (adPage && !adPage.isClosed() && adPage !== activePage) {
+                    await saveDiagnostics(adPage, path.resolve(__dirname, 'index2-ad.png'));
                 }
                 process.exitCode = 1;
                 return;
@@ -383,7 +424,6 @@ async function saveDiagnostics(diagPage, screenshotPath) {
         await saveDiagnostics(diagPage, screenshotPath);
         process.exitCode = 1;
     } finally {
-        // Zamknięcie kontekstu finalizuje pliki wideo przed ich zapisaniem
         try {
             await context.close();
             for (let i = 0; i < trackedPages.length; i++) {
