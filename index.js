@@ -151,11 +151,10 @@ async function handleAdVerificationPage(adPage, mainPage, timeout = 60000) {
             return;
         }
 
-        // 1. Zgody cookies i zamykanie reklamy (zapisz czas zamknięcia)
-        const closedAd = await dismissAdsAndConsent(adPage);
-        if (closedAd) {
+        // 1. Zgody cookies i zamykanie reklamy
+        if (await dismissAdsAndConsent(adPage)) {
             closedAdAt = Date.now();
-            console.log('[Runner] Zamknięto reklamę — czekam na zaliczenie weryfikacji...');
+            console.log('[Runner] Zamknięto reklamę — odczekuję przed powrotem...');
         }
 
         // 2. Okienko Google Offerwall ("Dostęp do całej...")
@@ -192,37 +191,44 @@ async function handleAdVerificationPage(adPage, mainPage, timeout = 60000) {
             console.log('[Runner] Odliczanie na karcie reklamy zakończone. Tekst:', adText.replace(/\s+/g, ' ').trim().slice(0, 220));
         }
 
-        // 5. Po kliknięciu "Zamknij" odczekaj min. 6 s na karcie reklamy przed kliknięciem #powrot
-        if (closedAdAt > 0 && Date.now() - closedAdAt < 6000) {
+        // 5. Po kliknięciu "Zamknij" odczekaj min. 5 s przed kliknięciem #powrot
+        if (closedAdAt > 0 && Date.now() - closedAdAt < 5000) {
             await sleep(500);
             continue;
         }
 
-        // 6. Kliknięcie przycisku powrotu (#powrot)
+        // 6. Kliknięcie przycisku powrotu ("Wróć do bramki SMS" / #powrot)
         const returnBtn = adPage.locator('#powrot, button:has-text("Wróć do bramki SMS"), a:has-text("Wróć do bramki SMS")');
         if (await clickFirstVisible(returnBtn, false)) {
             console.log('[Runner] Kliknięto przycisk "Wróć do bramki SMS" (#powrot)');
 
-            const navDeadline = Date.now() + 15000;
+            const navDeadline = Date.now() + 8000;
+            let closedAdAfterPowrot = false;
+
             while (Date.now() < navDeadline) {
                 if (adPage.isClosed()) {
                     console.log('[Runner] Karta z reklamą zamknęła się po kliknięciu #powrot');
                     return;
                 }
-                if (!adPage.url().includes('reklama.php')) {
+                if (!adPage.url().includes('reklama.php') && !adPage.url().includes('#google_vignette')) {
                     console.log('[Runner] Przekierowano z reklama.php na:', adPage.url());
                     await adPage.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
                     await sleep(DELAY);
                     return;
                 }
                 if (await dismissAdsAndConsent(adPage)) {
-                    await sleep(2000);
-                } else {
-                    await sleep(400);
+                    closedAdAfterPowrot = true;
+                    closedAdAt = Date.now();
+                    console.log('[Runner] Zamknięto reklamę po kliknięciu #powrot — odczekuję i sprawdzam powrót...');
+                    await sleep(3000);
+                    break; // Wróć do głównej pętli, żeby po zamknięciu reklamy kliknąć #powrot ponownie jeśli karta nadal otwarta
                 }
+                await sleep(400);
             }
 
-            return;
+            if (!closedAdAfterPowrot) {
+                return;
+            }
         }
 
         await sleep(500);
@@ -327,23 +333,25 @@ async function saveDiagnostics(diagPage, screenshotPath) {
         }
     });
 
-    // Logowanie zapytań AJAX / API do mojabramka.pl (bez statycznych plików)
+    // Logowanie WYŁĄCZNIE zapytań do domeny mojabramka.pl (bez spamu Google Analytics/Ads)
     context.on('response', async (res) => {
         try {
-            const url = res.url();
-            if (!url.includes('mojabramka.pl')) return;
+            const rawUrl = res.url();
+            const parsed = new URL(rawUrl);
+            if (!parsed.hostname.endsWith('mojabramka.pl')) return;
+
             const type = res.request().resourceType();
-            if (!['fetch', 'xhr', 'document'].includes(type) && !url.includes('.php')) return;
-            if (url === 'https://mojabramka.pl/') return;
+            if (!['fetch', 'xhr', 'document'].includes(type) && !parsed.pathname.endsWith('.php')) return;
+            if (rawUrl === 'https://mojabramka.pl/' || rawUrl === 'https://www.mojabramka.pl/') return;
 
             let snippet = '';
-            if (['fetch', 'xhr'].includes(type) || url.includes('api') || url.includes('zadania')) {
+            if (['fetch', 'xhr'].includes(type) || parsed.pathname.includes('api')) {
                 const text = await res.text().catch(() => '');
-                snippet = text.replace(/\s+/g, ' ').trim().slice(0, 200);
+                snippet = text.replace(/\s+/g, ' ').trim().slice(0, 400);
             }
-            console.log(`[NET] ${res.status()} (${type}) ${url}${snippet ? ' -> ' + snippet : ''}`);
+            console.log(`[NET] ${res.status()} (${type}) ${rawUrl}${snippet ? ' -> ' + snippet : ''}`);
         } catch (_) {
-            // Ignoruj błędy odczytu odpowiedzi po zamknięciu strony
+            // Ignoruj niepoprawne URL lub zamknięte strony
         }
     });
 
@@ -431,7 +439,7 @@ async function saveDiagnostics(diagPage, screenshotPath) {
             await page.waitForLoadState('domcontentloaded').catch(() => {});
         }
 
-        // 8. Przejście reklamy (zamknięcie reklamy -> odczekanie 6 s -> #powrot)
+        // 8. Przejście reklamy (zamknięcie reklamy -> odczekanie -> #powrot)
         await handleAdVerificationPage(adPage, page, 60000);
 
         // 9. Powrót na kartę z formularzem i odczekanie do 15 s na odblokowanie/wysłanie
