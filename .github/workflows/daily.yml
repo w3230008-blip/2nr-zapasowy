@@ -1,16 +1,16 @@
 name: Codzienna Rejestracja SMS
 
 on:
-#  schedule:
-    - cron: '0 4 * * *'
+  schedule:
+    - cron: '0 6 * * *'
   workflow_dispatch:
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
   run-sisms-bot:
     runs-on: ubuntu-latest
-
-    env:
-      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
     steps:
       - name: Pobierz kod repozytorium
@@ -30,7 +30,7 @@ jobs:
       - name: Uruchom skrypt
         run: node index.js
         env:
-          PHONE_NUMBER: ${{ secrets.TIKTOK_PHONE }}
+          TIKTOK_PHONE: ${{ secrets.TIKTOK_PHONE }}
 
       - name: Sprawdź czy powstały screenshoty
         if: always()
