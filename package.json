@@ -1,0 +1,10 @@
+{
+  "name": "sisms-auto",
+  "version": "1.0.0",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "playwright": "^1.40.0"
+  }
+}
