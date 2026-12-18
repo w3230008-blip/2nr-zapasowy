@@ -2,7 +2,7 @@ name: Codzienna Rejestracja SMS
 
 on:
 #  schedule:
-#    - cron: '0 4 * * *'
+    - cron: '0 4 * * *'
   workflow_dispatch:
 
 jobs:
