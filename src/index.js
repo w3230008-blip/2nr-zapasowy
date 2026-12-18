@@ -3,7 +3,6 @@ import { launch } from '@cloudflare/playwright';
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-    // Ignoruj żądanie ikony, żeby przeglądarka nie odpalała drugiego Workera naraz
     if (url.pathname === '/favicon.ico') {
       return new Response(null, { status: 404 });
     }
@@ -22,6 +21,20 @@ export default {
 
     try {
       await page.goto('https://www.tiktok.com/pl-PL/', { waitUntil: 'domcontentloaded' });
+
+      // 0. Zamknięcie niebieskiego banera cookies (UE/PL), jeśli się pojawi
+      const cookieBtn = page
+        .getByRole('button', { name: /Zezwól na wszystkie|Odrzuć opcjonalne/i })
+        .or(page.getByText(/Zezwól na wszystkie lokalizacje|Odrzuć opcjonalne pliki cookie/i))
+        .first();
+
+      try {
+        await cookieBtn.waitFor({ state: 'visible', timeout: 5000 });
+        await cookieBtn.click();
+        await page.waitForTimeout(1000);
+      } catch {
+        // Baner nie pojawił się — przechodzimy dalej
+      }
 
       // 1. Zarejestruj się
       await page
@@ -115,7 +128,6 @@ export default {
       await sendCodeBtn.click({ timeout: 10000 });
       await page.waitForTimeout(5000);
 
-      // Zwróć zrzut ekranu bezpośrednio w przeglądarce
       const img = await page.screenshot({ fullPage: true });
       return new Response(img, {
         headers: { 'Content-Type': 'image/png' },
