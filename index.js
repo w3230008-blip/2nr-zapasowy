@@ -15,7 +15,7 @@ function normalizePolishPhone(raw) {
     return phone;
 }
 
-async function clickFirstVisible(locator, ignoreInsideSiteUI = false, timeout = 1500) {
+async function clickFirstVisible(locator, ignoreInsideSiteUI = false, timeout = 800) {
     const count = await locator.count().catch(() => 0);
     for (let i = 0; i < count; i++) {
         const el = locator.nth(i);
@@ -78,6 +78,26 @@ async function dismissAdsAndConsent(page) {
     return closedAny;
 }
 
+async function hasBlockingAdOverlay(page) {
+    if (!page || page.isClosed()) return false;
+    if (page.url().includes('#google_vignette')) return true;
+
+    return await page.evaluate(() => {
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const candidates = document.querySelectorAll('ins.adsbygoogle, iframe[id^="google_ads"], iframe[id^="aswift"], div[id*="vignette"]');
+        for (const el of candidates) {
+            const style = window.getComputedStyle(el);
+            if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity) === 0) continue;
+            const rect = el.getBoundingClientRect();
+            if (rect.width >= vw * 0.7 && rect.height >= vh * 0.6) {
+                return true;
+            }
+        }
+        return false;
+    }).catch(() => false);
+}
+
 async function waitForReady(page, selector, timeout = 15000) {
     const deadline = Date.now() + timeout;
     const locator = page.locator(selector);
@@ -105,8 +125,7 @@ async function isTaskModalUnlocked(mainPage) {
     const isModalVisible = await modal.isVisible().catch(() => false);
     if (!isModalVisible) return true;
 
-    const ratingVisible = await mainPage.locator('#ocena-forma').isVisible().catch(() => false);
-    return ratingVisible;
+    return await mainPage.locator('#ocena-forma').isVisible().catch(() => false);
 }
 
 async function handleAdVerificationPage(adPage, mainPage, timeout = 60000) {
@@ -114,6 +133,7 @@ async function handleAdVerificationPage(adPage, mainPage, timeout = 60000) {
     const deadline = startedAt + timeout;
     let lastOfferwallClick = 0;
     let loggedCountdownDone = false;
+    let closedAdAt = 0;
 
     console.log('[Runner] Oczekiwanie na przejście weryfikacji reklamowej...');
 
@@ -131,8 +151,12 @@ async function handleAdVerificationPage(adPage, mainPage, timeout = 60000) {
             return;
         }
 
-        // 1. Zgody cookies i zamykanie reklam (w tym Vignette)
-        await dismissAdsAndConsent(adPage);
+        // 1. Zgody cookies i zamykanie reklamy (zapisz czas zamknięcia)
+        const closedAd = await dismissAdsAndConsent(adPage);
+        if (closedAd) {
+            closedAdAt = Date.now();
+            console.log('[Runner] Zamknięto reklamę — czekam na zaliczenie weryfikacji...');
+        }
 
         // 2. Okienko Google Offerwall ("Dostęp do całej...")
         if (Date.now() - lastOfferwallClick > 3000) {
@@ -147,13 +171,18 @@ async function handleAdVerificationPage(adPage, mainPage, timeout = 60000) {
             }
         }
 
-        // 3. Sprawdź czy trwa jeszcze odliczanie "Poczekaj X s" na reklama.php
+        // 3. Jeśli nadal wisi nakładka reklamowa (np. Vignette), NIE klikaj jeszcze #powrot
+        if (await hasBlockingAdOverlay(adPage)) {
+            await sleep(500);
+            continue;
+        }
+
+        // 4. Sprawdź czy trwa jeszcze odliczanie "Poczekaj X s" na reklama.php
         const adText = await adPage.evaluate(() => document.body?.innerText || '').catch(() => '');
         const countdownMatch = adText.match(/Poczekaj\s+(\d+)\s*s/i);
         const elapsed = Date.now() - startedAt;
 
         if (countdownMatch && elapsed < 12000) {
-            // Jeszcze trwa odliczanie — nie klikaj #powrot przedwcześnie
             await sleep(500);
             continue;
         }
@@ -163,12 +192,17 @@ async function handleAdVerificationPage(adPage, mainPage, timeout = 60000) {
             console.log('[Runner] Odliczanie na karcie reklamy zakończone. Tekst:', adText.replace(/\s+/g, ' ').trim().slice(0, 220));
         }
 
-        // 4. Kliknięcie przycisku powrotu (#powrot)
+        // 5. Po kliknięciu "Zamknij" odczekaj min. 6 s na karcie reklamy przed kliknięciem #powrot
+        if (closedAdAt > 0 && Date.now() - closedAdAt < 6000) {
+            await sleep(500);
+            continue;
+        }
+
+        // 6. Kliknięcie przycisku powrotu (#powrot)
         const returnBtn = adPage.locator('#powrot, button:has-text("Wróć do bramki SMS"), a:has-text("Wróć do bramki SMS")');
         if (await clickFirstVisible(returnBtn, false)) {
             console.log('[Runner] Kliknięto przycisk "Wróć do bramki SMS" (#powrot)');
 
-            // Po kliknięciu #powrot może wyskoczyć Google Vignette — zamykaj je w pętli!
             const navDeadline = Date.now() + 15000;
             while (Date.now() < navDeadline) {
                 if (adPage.isClosed()) {
@@ -181,8 +215,11 @@ async function handleAdVerificationPage(adPage, mainPage, timeout = 60000) {
                     await sleep(DELAY);
                     return;
                 }
-                await dismissAdsAndConsent(adPage);
-                await sleep(400);
+                if (await dismissAdsAndConsent(adPage)) {
+                    await sleep(2000);
+                } else {
+                    await sleep(400);
+                }
             }
 
             return;
@@ -199,7 +236,7 @@ async function submitOptionalRating(page) {
 
     const ratingForm = page.locator('#ocena-forma');
     try {
-        await ratingForm.waitFor({ state: 'visible', timeout: 8000 });
+        await ratingForm.waitFor({ state: 'visible', timeout: 3000 });
     } catch (_) {
         return false;
     }
@@ -290,6 +327,26 @@ async function saveDiagnostics(diagPage, screenshotPath) {
         }
     });
 
+    // Logowanie zapytań AJAX / API do mojabramka.pl (bez statycznych plików)
+    context.on('response', async (res) => {
+        try {
+            const url = res.url();
+            if (!url.includes('mojabramka.pl')) return;
+            const type = res.request().resourceType();
+            if (!['fetch', 'xhr', 'document'].includes(type) && !url.includes('.php')) return;
+            if (url === 'https://mojabramka.pl/') return;
+
+            let snippet = '';
+            if (['fetch', 'xhr'].includes(type) || url.includes('api') || url.includes('zadania')) {
+                const text = await res.text().catch(() => '');
+                snippet = text.replace(/\s+/g, ' ').trim().slice(0, 200);
+            }
+            console.log(`[NET] ${res.status()} (${type}) ${url}${snippet ? ' -> ' + snippet : ''}`);
+        } catch (_) {
+            // Ignoruj błędy odczytu odpowiedzi po zamknięciu strony
+        }
+    });
+
     const trackedPages = [];
     const trackPage = (p, label) => {
         const existing = trackedPages.find((item) => item.page === p);
@@ -374,46 +431,59 @@ async function saveDiagnostics(diagPage, screenshotPath) {
             await page.waitForLoadState('domcontentloaded').catch(() => {});
         }
 
-        // 8. Przejście reklamy (odczekanie 5s / Offerwall -> #powrot + zamknięcie Vignette)
+        // 8. Przejście reklamy (zamknięcie reklamy -> odczekanie 6 s -> #powrot)
         await handleAdVerificationPage(adPage, page, 60000);
 
-        // 9. Powrót na kartę z formularzem (wywołanie focus/visibilitychange)
+        // 9. Powrót na kartę z formularzem i odczekanie do 15 s na odblokowanie/wysłanie
         if (!page.isClosed()) {
             await page.bringToFront().catch(() => {});
-            await sleep(2000);
         }
 
-        const candidatePages = [];
-        if (!page.isClosed()) candidatePages.push(page);
-        if (adPage && !adPage.isClosed() && adPage !== page) candidatePages.push(adPage);
+        console.log('[Runner] Oczekiwanie na odblokowanie i wysyłkę po powrocie...');
+        let confirmed = false;
+        let activePage = (!page.isClosed()) ? page : adPage;
+        const confirmDeadline = Date.now() + 15000;
 
-        let rated = false;
-        let activePage = candidatePages[0] || page;
+        while (Date.now() < confirmDeadline) {
+            const candidatePages = [];
+            if (!page.isClosed()) candidatePages.push(page);
+            if (adPage && !adPage.isClosed() && adPage !== page) candidatePages.push(adPage);
 
-        for (const candidate of candidatePages) {
-            await dismissAdsAndConsent(candidate);
-            if (await submitOptionalRating(candidate)) {
-                rated = true;
-                activePage = candidate;
-                break;
-            }
-        }
+            for (const candidate of candidatePages) {
+                await dismissAdsAndConsent(candidate);
 
-        if (!rated) {
-            console.warn('[Runner] Formularz oceny (#ocena-forma) nie pojawił się na żadnej karcie.');
-            const modalStillOpen = await page.locator('div.okno.okno--zadania').isVisible().catch(() => false);
-            const bodyLower = await activePage.evaluate(() => (document.body?.innerText || '').toLowerCase()).catch(() => '');
-            const looksSent = !modalStillOpen || bodyLower.includes('wysłan') || bodyLower.includes('wiadomość została');
-
-            if (!looksSent) {
-                console.error('[Runner] Brak potwierdzenia wysyłki SMS po powrocie z reklamy (okno zadań nadal otwarte).');
-                await saveDiagnostics(activePage, screenshotPath);
-                if (adPage && !adPage.isClosed() && adPage !== activePage) {
-                    await saveDiagnostics(adPage, path.resolve(__dirname, 'index2-ad.png'));
+                if (await submitOptionalRating(candidate)) {
+                    confirmed = true;
+                    activePage = candidate;
+                    break;
                 }
-                process.exitCode = 1;
-                return;
+
+                const modalOpen = await candidate.locator('div.okno.okno--zadania').isVisible().catch(() => false);
+                const bodyLower = await candidate.evaluate(() => (document.body?.innerText || '').toLowerCase()).catch(() => '');
+
+                if (
+                    bodyLower.includes('wiadomość została wysłana') ||
+                    bodyLower.includes('sms został wysłany') ||
+                    (candidate === page && !modalOpen && bodyLower.includes('dziękujemy'))
+                ) {
+                    confirmed = true;
+                    activePage = candidate;
+                    break;
+                }
             }
+
+            if (confirmed) break;
+            await sleep(500);
+        }
+
+        if (!confirmed) {
+            console.error('[Runner] Brak potwierdzenia wysyłki SMS po powrocie z reklamy.');
+            await saveDiagnostics(activePage, screenshotPath);
+            if (adPage && !adPage.isClosed() && adPage !== activePage) {
+                await saveDiagnostics(adPage, path.resolve(__dirname, 'index2-ad.png'));
+            }
+            process.exitCode = 1;
+            return;
         }
 
         console.log('[Runner] Końcowy URL:', activePage.url());
