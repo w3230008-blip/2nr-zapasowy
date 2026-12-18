@@ -84,7 +84,7 @@ async function dismissAdsAndConsent(page, hideFloatingAdsOnMain = false) {
                 continue;
             }
 
-            const textClose = frame.locator('text=/^(Zamknij|X|×|✕)$/i');
+            const textClose = frame.getByText(/^(Zamknij|X|×|✕)$/i);
             if (await clickFirstVisible(textClose, isMainFrame)) {
                 console.log('[Runner] Zamknięto reklamę ("Zamknij" / "X")');
                 closedAny = true;
@@ -226,10 +226,10 @@ async function logPageTaskScripts(page, label) {
         for (const src of extScripts) {
             try {
                 const txt = await fetch(src).then((r) => r.text());
-                const idx = txt.search(/visibilitychange|akcja=sprawdz|okno--zadania|sendCode/);
+                const idx = txt.search(/visibilitychange|addEventListener\(['"]focus['"]|akcja=sprawdz/);
                 if (idx !== -1) {
-                    const start = Math.max(0, idx - 300);
-                    results.push(`[EXT ${src}] ` + txt.slice(start, start + 2500).replace(/\s+/g, ' '));
+                    const start = Math.max(0, idx - 400);
+                    results.push(`[EXT ${src}] ` + txt.slice(start, start + 2400).replace(/\s+/g, ' '));
                 }
             } catch (_) {
                 // Ignoruj błędy pobrania
@@ -275,27 +275,27 @@ async function forceFocusOnMainPage(page) {
 }
 
 async function tryClickOfferwall(adPage) {
-    const offerwallSelectors = [
-        'button:has-text("Obejrzyj reklamę, aby odblokować")',
-        '[role="button"]:has-text("Obejrzyj reklamę, aby odblokować")',
-        'text=/Obejrzyj reklamę.*odblokować/i',
-        'button.fc-rewarded-ad-button',
-        'button:has(div.fc-list-item-text-container)',
-        'div.fc-list-item-text-container',
-        'button:has-text("Dostęp do całej")'
-    ].join(', ');
+    const offerwallRegex = /Obejrzyj reklamę.*odblokować|Obejrzyj krótką reklamę|Dostęp do całej/i;
 
     for (const frame of adPage.frames()) {
-        try {
-            const offerwallBtn = frame.locator(offerwallSelectors);
-            if (await clickFirstVisible(offerwallBtn, false, 1500)) {
-                console.log('[Runner] Kliknięto opcję Offerwall ("Obejrzyj reklamę, aby odblokować!")');
-                return true;
+        const candidates = [
+            frame.locator('button.fc-rewarded-ad-button, button.fc-list-item-button, [role="button"].fc-list-item-button, div.fc-list-item-text-container'),
+            frame.locator('button, [role="button"], a').filter({ hasText: offerwallRegex }),
+            frame.getByText(offerwallRegex)
+        ];
+
+        for (const locator of candidates) {
+            try {
+                if (await clickFirstVisible(locator, false, 1500)) {
+                    console.log('[Runner] Kliknięto opcję Offerwall (uruchomienie reklamy)');
+                    return true;
+                }
+            } catch (_) {
+                // Ignoruj ramki w trakcie przeładowania
             }
-        } catch (_) {
-            // Ignoruj ramki w trakcie ładowania
         }
     }
+
     return false;
 }
 
@@ -321,7 +321,7 @@ async function handleAdVerificationPage(adPage, mainPage, timeout = 90000) {
             return;
         }
 
-        // 1. Okienko Google Offerwall ("Obejrzyj reklamę, aby odblokować!" / "Dostęp do całej...")
+        // 1. Okienko Google Offerwall ("Obejrzyj reklamę, aby odblokować!" / "Obejrzyj krótką reklamę" / "Dostęp do całej...")
         if (Date.now() - lastOfferwallClick > 3000) {
             if (await tryClickOfferwall(adPage)) {
                 lastOfferwallClick = Date.now();
