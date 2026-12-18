@@ -1,3 +1,4 @@
+const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright');
 
@@ -104,25 +105,20 @@ async function handleAdVerificationPage(adPage, timeout = 60000) {
 
     console.log('[Runner] Oczekiwanie na przejście weryfikacji reklamowej...');
 
+    // Daj chwilę na załadowanie zewnętrznych skryptów reklamowych (np. Offerwall)
+    await adPage.waitForLoadState('load', { timeout: 5000 }).catch(() => {});
+    await sleep(DELAY);
+
     while (Date.now() < deadline) {
         if (adPage.isClosed()) {
             console.log('[Runner] Karta z reklamą została zamknięta');
             return;
         }
 
-        // Zgody cookies i zamykanie reklamy (w tym #dismiss-button-element w iframe doubleclick)
+        // 1. Zgody cookies i zamykanie reklamy
         await dismissAdsAndConsent(adPage);
 
-        // Przycisk powrotu po zaliczeniu reklamy
-        const returnBtn = adPage.locator('#powrot, button:has-text("Wróć do bramki SMS"), a:has-text("Wróć do bramki SMS")');
-        if (await clickFirstVisible(returnBtn, false)) {
-            console.log('[Runner] Kliknięto przycisk "Wróć do bramki SMS" (#powrot)');
-            await adPage.waitForLoadState('domcontentloaded').catch(() => {});
-            await sleep(DELAY);
-            return;
-        }
-
-        // Okienko Google Offerwall ("Dostęp do całej...") uruchamiające reklamę z nagrodą
+        // 2. Najpierw sprawdź okienko Google Offerwall ("Dostęp do całej...")
         if (Date.now() - lastOfferwallClick > 3000) {
             const offerwallBtn = adPage.locator(
                 'button:has(div.fc-list-item-text-container), div.fc-list-item-text-container, button:has-text("Dostęp do całej")'
@@ -131,7 +127,28 @@ async function handleAdVerificationPage(adPage, timeout = 60000) {
                 console.log('[Runner] Kliknięto opcję "Dostęp do całej..." (uruchomienie reklamy)');
                 lastOfferwallClick = Date.now();
                 await sleep(1000);
+                continue;
             }
+        }
+
+        // 3. Przycisk powrotu po zaliczeniu reklamy
+        const returnBtn = adPage.locator('#powrot, button:has-text("Wróć do bramki SMS"), a:has-text("Wróć do bramki SMS")');
+        if (await clickFirstVisible(returnBtn, false)) {
+            console.log('[Runner] Kliknięto przycisk "Wróć do bramki SMS" (#powrot)');
+
+            // Czekaj aż strona faktycznie opuści reklama.php lub karta zostanie zamknięta
+            await Promise.race([
+                adPage.waitForURL((url) => !url.toString().includes('reklama.php'), { timeout: 15000 }).catch(() => {}),
+                adPage.waitForEvent('close', { timeout: 15000 }).catch(() => {})
+            ]);
+
+            if (!adPage.isClosed()) {
+                await adPage.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
+                await adPage.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
+            }
+
+            await sleep(DELAY);
+            return;
         }
 
         await sleep(500);
@@ -141,14 +158,13 @@ async function handleAdVerificationPage(adPage, timeout = 60000) {
 }
 
 async function submitOptionalRating(page) {
-    if (page.isClosed()) return;
+    if (page.isClosed()) return false;
 
     const ratingForm = page.locator('#ocena-forma');
     try {
         await ratingForm.waitFor({ state: 'visible', timeout: 8000 });
     } catch (_) {
-        console.log('[Runner] Formularz oceny (#ocena-forma) nie pojawił się – pomijam.');
-        return;
+        return false;
     }
 
     const star5 = page.locator('#ocena-5, label[for="ocena-5"], #ocena-forma fieldset label:first-of-type');
@@ -161,6 +177,36 @@ async function submitOptionalRating(page) {
     if (await clickFirstVisible(submitRating, false)) {
         console.log('[Runner] Kliknięto "Wyślij ocenę" (#ocena-wyslij)');
         await sleep(DELAY);
+    }
+
+    return true;
+}
+
+async function saveDiagnostics(diagPage, screenshotPath) {
+    if (!diagPage || diagPage.isClosed()) return;
+
+    await diagPage.waitForLoadState('domcontentloaded').catch(() => {});
+    const url = diagPage.url();
+    const bodyText = await diagPage.evaluate(() => document.body?.innerText?.slice(0, 1500) || '').catch(() => '');
+
+    console.error('--- DIAGNOSTYKA ---');
+    console.error('URL:', url);
+    console.error('Fragment treści strony:\n', bodyText);
+    console.error('-------------------');
+
+    try {
+        await diagPage.screenshot({
+            path: screenshotPath,
+            fullPage: true,
+            animations: 'disabled',
+            timeout: 10000
+        });
+        console.log(`Zapisano zrzut ekranu: ${screenshotPath}`);
+    } catch (shotErr) {
+        console.error('Nie udało się zrobić fullPage screenshota:', shotErr.message);
+        await diagPage.screenshot({ path: screenshotPath, timeout: 5000 })
+            .then(() => console.log(`Zapisano zwykły zrzut ekranu: ${screenshotPath}`))
+            .catch((e) => console.error('Całkowity błąd screenshota:', e.message));
     }
 }
 
@@ -176,22 +222,54 @@ async function submitOptionalRating(page) {
 
     const senderPhone = normalizePolishPhone(process.env.SENDER_PHONE || '600100200');
     const messageText = process.env.SMS_MESSAGE || 'mojabramka.pl';
+    const headless = process.env.HEADLESS !== 'false';
 
-    const browser = await chromium.launch({
-        headless: true,
+    const videosDir = path.resolve(__dirname, 'videos');
+    const rawVideosDir = path.join(videosDir, '.raw');
+    fs.mkdirSync(rawVideosDir, { recursive: true });
+
+    const launchOptions = {
+        headless,
         args: [
             '--no-sandbox',
             '--disable-setuid-sandbox',
             '--disable-blink-features=AutomationControlled'
         ]
-    });
+    };
+
+    if (process.env.PROXY_SERVER) {
+        launchOptions.proxy = { server: process.env.PROXY_SERVER };
+        console.log('[Runner] Używam proxy:', process.env.PROXY_SERVER);
+    }
+
+    const browser = await chromium.launch(launchOptions);
 
     const context = await browser.newContext({
-        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        locale: 'pl-PL'
+        locale: 'pl-PL',
+        timezoneId: 'Europe/Warsaw',
+        viewport: { width: 1366, height: 768 },
+        recordVideo: {
+            dir: rawVideosDir,
+            size: { width: 1366, height: 768 }
+        }
+    });
+
+    const trackedPages = [];
+    const trackPage = (p, label) => {
+        const existing = trackedPages.find((item) => item.page === p);
+        if (existing) {
+            if (label) existing.label = label;
+            return;
+        }
+        trackedPages.push({ page: p, label, video: p.video() });
+    };
+
+    context.on('page', (newP) => {
+        trackPage(newP, `dodatkowa-${trackedPages.length + 1}`);
     });
 
     const page = await context.newPage();
+    trackPage(page, 'glowna');
     page.setDefaultTimeout(15000);
 
     await page.addInitScript(() => {
@@ -254,6 +332,7 @@ async function submitOptionalRating(page) {
         const newPage = await popupPromise;
         adPage = newPage || page;
         if (newPage) {
+            trackPage(newPage, 'reklama');
             await newPage.waitForLoadState('domcontentloaded').catch(() => {});
             console.log(`[Runner] Otwarto nową kartę zadania: ${newPage.url()}`);
         } else {
@@ -263,45 +342,66 @@ async function submitOptionalRating(page) {
         // 8. Przejście reklamy (Offerwall -> Reklama -> #powrot)
         await handleAdVerificationPage(adPage, 60000);
 
-        // 9. Powrót na stronę główną i opcjonalna ocena (#ocena-forma)
-        const activePage = (!adPage.isClosed() && adPage.url().includes('mojabramka.pl') && !adPage.url().includes('reklama.php'))
-            ? adPage
-            : page;
+        // 9. Powrót na stronę główną i weryfikacja rezultatu
+        const candidatePages = [];
+        if (adPage && !adPage.isClosed()) candidatePages.push(adPage);
+        if (!page.isClosed() && page !== adPage) candidatePages.push(page);
 
-        await dismissAdsAndConsent(activePage);
-        await submitOptionalRating(activePage);
+        let rated = false;
+        let activePage = candidatePages[0] || page;
 
+        for (const candidate of candidatePages) {
+            await dismissAdsAndConsent(candidate);
+            if (await submitOptionalRating(candidate)) {
+                rated = true;
+                activePage = candidate;
+                break;
+            }
+        }
+
+        if (!rated) {
+            console.warn('[Runner] Formularz oceny (#ocena-forma) nie pojawił się na żadnej karcie.');
+            const bodyLower = await activePage.evaluate(() => (document.body?.innerText || '').toLowerCase()).catch(() => '');
+            const looksSent = bodyLower.includes('wysłan') || bodyLower.includes('wiadomość została');
+
+            if (!looksSent) {
+                console.error('[Runner] Brak potwierdzenia wysyłki SMS po powrocie z reklamy.');
+                await saveDiagnostics(activePage, screenshotPath);
+                if (activePage !== page && !page.isClosed()) {
+                    await saveDiagnostics(page, path.resolve(__dirname, 'index2-main.png'));
+                }
+                process.exitCode = 1;
+                return;
+            }
+        }
+
+        console.log('[Runner] Końcowy URL:', activePage.url());
         console.log('[Runner] Skrypt zakończył działanie pomyślnie.');
     } catch (error) {
         console.error('Wystąpił błąd podczas działania skryptu:', error.message);
-
         const diagPage = (adPage && !adPage.isClosed()) ? adPage : page;
-        await diagPage.waitForLoadState('domcontentloaded').catch(() => {});
-        const url = diagPage.url();
-        const bodyText = await diagPage.evaluate(() => document.body?.innerText?.slice(0, 1200) || '').catch(() => '');
-
-        console.error('--- DIAGNOSTYKA ---');
-        console.error('URL:', url);
-        console.error('Fragment treści strony:\n', bodyText);
-        console.error('-------------------');
-
-        try {
-            await diagPage.screenshot({
-                path: screenshotPath,
-                fullPage: true,
-                animations: 'disabled',
-                timeout: 10000
-            });
-            console.log(`Zapisano zrzut ekranu: ${screenshotPath}`);
-        } catch (shotErr) {
-            console.error('Nie udało się zrobić fullPage screenshota:', shotErr.message);
-            await diagPage.screenshot({ path: screenshotPath, timeout: 5000 })
-                .then(() => console.log(`Zapisano zwykły zrzut ekranu: ${screenshotPath}`))
-                .catch((e) => console.error('Całkowity błąd screenshota:', e.message));
-        }
-
+        await saveDiagnostics(diagPage, screenshotPath);
         process.exitCode = 1;
     } finally {
+        // Zamknięcie kontekstu finalizuje pliki wideo przed ich zapisaniem
+        try {
+            await context.close();
+            for (let i = 0; i < trackedPages.length; i++) {
+                const item = trackedPages[i];
+                if (!item.video) continue;
+                const outFile = path.join(videosDir, `nagranie-${i + 1}-${item.label}.webm`);
+                await item.video.saveAs(outFile).catch((e) => {
+                    console.error(`[Runner] Nie udało się zapisać nagrania ${outFile}:`, e.message);
+                });
+                if (fs.existsSync(outFile)) {
+                    console.log(`[Runner] Zapisano nagranie wideo: ${outFile}`);
+                }
+            }
+            fs.rmSync(rawVideosDir, { recursive: true, force: true });
+        } catch (vidErr) {
+            console.error('[Runner] Błąd podczas zapisywania nagrań:', vidErr.message);
+        }
+
         await browser.close().catch(() => {});
     }
 })();
