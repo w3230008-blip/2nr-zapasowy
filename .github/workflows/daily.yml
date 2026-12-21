@@ -1,48 +1,41 @@
-name: Codzienna Rejestracja SMS2
-
-on:
-#  schedule:
-#    - cron: '0 6 * * *'
-  workflow_dispatch:
-
-env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
-
-jobs:
-  run-sisms-bot:
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Pobierz kod repozytorium
-        uses: actions/checkout@v4
-
-      - name: Zainstaluj Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-
-      - name: Zainstaluj zależności
-        run: npm install
-
-      - name: Zainstaluj przeglądarki Playwright
-        run: npx playwright install chromium --with-deps
-
-      - name: Uruchom skrypt
+      - name: Wyślij zapasowy SMS po 2 kolejnych błędach
+        if: steps.run_bot.outcome == 'failure'
         env:
-          HEADLESS: "false"
-          TIKTOK_PHONE: ${{ secrets.TIKTOK_PHONE }}
-        run: xvfb-run --auto-servernum node index.js
+          GH_TOKEN: ${{ github.token }}
+          SENDLY_API_KEY: ${{ secrets.SENDLY_API_KEY }}
+          SENDLY_TO_PHONE: ${{ secrets.SENDLY_TO_PHONE }}
+        run: |
+          set -euo pipefail
 
-      - name: Sprawdź czy powstały screenshoty
-        if: always()
-        run: ls -la *.png || true
+          WF_ID=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}" --jq '.workflow_id')
+          PREV_CONCLUSIONS=$(gh api "repos/${{ github.repository }}/actions/workflows/${WF_ID}/runs?status=completed&per_page=5" \
+            | jq -r --argjson cur "${{ github.run_id }}" '.workflow_runs[] | select(.id != $cur) | .conclusion')
 
-      - name: Wyślij nagrania i zrzuty ekranu
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: playwright-debug
-          path: |
-            videos/*.webm
-            index2*.png
-          if-no-files-found: ignore
+          FIRST_PREV=$(printf '%s\n' "$PREV_CONCLUSIONS" | sed -n '1p')
+          SECOND_PREV=$(printf '%s\n' "$PREV_CONCLUSIONS" | sed -n '2p')
+
+          echo "Poprzednie zakończone uruchomienia: 1='${FIRST_PREV:-brak}', 2='${SECOND_PREV:-brak}'"
+
+          # Jeśli chcesz wysyłać TYLKO raz (dokładnie przy 2. błędzie, a nie przy 3., 4. itd.), zamień warunek poniżej na:
+          # if [ "$FIRST_PREV" = "failure" ] && [ "$SECOND_PREV" != "failure" ]; then
+          if [ "$FIRST_PREV" = "failure" ]; then
+            echo "Wykryto co najmniej 2 kolejne nieudane uruchomienia — wysyłam SMS przez Sendly..."
+            if [ -z "${SENDLY_TO_PHONE}" ]; then
+              echo "BŁĄD: brak sekretu SENDLY_TO_PHONE"
+              exit 1
+            fi
+
+            PAYLOAD=$(jq -n \
+              --arg from "48457115058" \
+              --arg to "$SENDLY_TO_PHONE" \
+              --arg body "Twoj kod: 8391" \
+              '{from: $from, to: $to, body: $body}')
+
+            curl -fsS -X POST "https://api.sendly.link/api/sms" \
+              -H "Authorization: Bearer ${SENDLY_API_KEY}" \
+              -H "Content-Type: application/json" \
+              -d "$PAYLOAD"
+            echo ""
+          else
+            echo "Poprzednie uruchomienie nie było błędem — nie wysyłam SMS."
+          fi

@@ -1,0 +1,48 @@
+name: Codzienna Rejestracja SMS2
+
+on:
+#  schedule:
+#    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  run-sisms-bot:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Pobierz kod repozytorium
+        uses: actions/checkout@v4
+
+      - name: Zainstaluj Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Zainstaluj zależności
+        run: npm install
+
+      - name: Zainstaluj przeglądarki Playwright
+        run: npx playwright install chromium --with-deps
+
+      - name: Uruchom skrypt
+        env:
+          HEADLESS: "false"
+          TIKTOK_PHONE: ${{ secrets.TIKTOK_PHONE }}
+        run: xvfb-run --auto-servernum node index.js
+
+      - name: Sprawdź czy powstały screenshoty
+        if: always()
+        run: ls -la *.png || true
+
+      - name: Wyślij nagrania i zrzuty ekranu
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-debug
+          path: |
+            videos/*.webm
+            index2*.png
+          if-no-files-found: ignore
