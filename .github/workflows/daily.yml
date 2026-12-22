@@ -1,30 +1,91 @@
-      - name: Wyślij zapasowy SMS po 2 kolejnych błędach
-        if: steps.run_bot.outcome == 'failure'
+name: Codzienna Rejestracja SMS2
+
+on:
+#  schedule:
+#    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  run-sisms-bot:
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+
+    steps:
+      - name: Pobierz kod repozytorium
+        uses: actions/checkout@v4
+
+      - name: Zainstaluj Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Zainstaluj zależności
+        run: npm install
+
+      - name: Zainstaluj przeglądarki Playwright
+        run: npx playwright install chromium --with-deps
+
+      - name: Uruchom skrypt
+        env:
+          HEADLESS: "false"
+          TIKTOK_PHONE: ${{ secrets.TIKTOK_PHONE }}
+        run: xvfb-run --auto-servernum node index.js
+
+      - name: Sprawdź czy powstały screenshoty
+        if: always()
+        run: ls -la *.png || true
+
+      - name: Wyślij nagrania i zrzuty ekranu
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-debug
+          path: |
+            videos/*.webm
+            index2*.png
+          if-no-files-found: ignore
+
+      - name: Wyślij SMS przy 3. kolejnym dniu z błędem
+        if: failure()
         env:
           GH_TOKEN: ${{ github.token }}
           SENDLY_API_KEY: ${{ secrets.SENDLY_API_KEY }}
           SENDLY_TO_PHONE: ${{ secrets.SENDLY_TO_PHONE }}
         run: |
-          set -euo pipefail
+          WORKFLOW_FILE=$(basename "${GITHUB_WORKFLOW_REF%@*}")
+          TODAY=$(date -u +%Y-%m-%d)
 
-          WF_ID=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}" --jq '.workflow_id')
-          PREV_CONCLUSIONS=$(gh api "repos/${{ github.repository }}/actions/workflows/${WF_ID}/runs?status=completed&per_page=5" \
-            | jq -r --argjson cur "${{ github.run_id }}" '.workflow_runs[] | select(.id != $cur) | .conclusion')
+          # Policz ile ostatnich dni (przed dzisiejszym) zakończyło się bez sukcesu
+          PREV_FAIL_DAYS=$(gh run list \
+            --workflow="$WORKFLOW_FILE" \
+            --status=completed \
+            --limit=30 \
+            --json conclusion,createdAt \
+            --jq --arg today "$TODAY" '
+              map(select(
+                (.conclusion == "success" or .conclusion == "failure" or .conclusion == "timed_out")
+                and (.createdAt[0:10] != $today)
+              ))
+              | group_by(.createdAt[0:10])
+              | reverse
+              | reduce .[] as $day (
+                  {count: 0, stop: false};
+                  if .stop then .
+                  elif ($day | any(.conclusion == "success")) then .stop = true
+                  else .count += 1
+                  end
+                )
+              | .count
+            ')
 
-          FIRST_PREV=$(printf '%s\n' "$PREV_CONCLUSIONS" | sed -n '1p')
-          SECOND_PREV=$(printf '%s\n' "$PREV_CONCLUSIONS" | sed -n '2p')
+          echo "Poprzednie kolejne dni z błędem: ${PREV_FAIL_DAYS}"
 
-          echo "Poprzednie zakończone uruchomienia: 1='${FIRST_PREV:-brak}', 2='${SECOND_PREV:-brak}'"
-
-          # Jeśli chcesz wysyłać TYLKO raz (dokładnie przy 2. błędzie, a nie przy 3., 4. itd.), zamień warunek poniżej na:
-          # if [ "$FIRST_PREV" = "failure" ] && [ "$SECOND_PREV" != "failure" ]; then
-          if [ "$FIRST_PREV" = "failure" ]; then
-            echo "Wykryto co najmniej 2 kolejne nieudane uruchomienia — wysyłam SMS przez Sendly..."
-            if [ -z "${SENDLY_TO_PHONE}" ]; then
-              echo "BŁĄD: brak sekretu SENDLY_TO_PHONE"
-              exit 1
-            fi
-
+          # Jeśli 2 poprzednie dni się nie udały i dziś też jest błąd (3. dzień z rzędu)
+          if [ "$PREV_FAIL_DAYS" -eq 2 ]; then
             PAYLOAD=$(jq -n \
               --arg from "48457115058" \
               --arg to "$SENDLY_TO_PHONE" \
@@ -35,7 +96,4 @@
               -H "Authorization: Bearer ${SENDLY_API_KEY}" \
               -H "Content-Type: application/json" \
               -d "$PAYLOAD"
-            echo ""
-          else
-            echo "Poprzednie uruchomienie nie było błędem — nie wysyłam SMS."
           fi
