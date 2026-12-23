@@ -65,22 +65,22 @@ jobs:
             --status=completed \
             --limit=30 \
             --json conclusion,createdAt \
-            --jq --arg today "$TODAY" '
-              map(select(
-                (.conclusion == "success" or .conclusion == "failure" or .conclusion == "timed_out")
-                and (.createdAt[0:10] != $today)
-              ))
-              | group_by(.createdAt[0:10])
-              | reverse
-              | reduce .[] as $day (
-                  {count: 0, stop: false};
-                  if .stop then .
-                  elif ($day | any(.conclusion == "success")) then .stop = true
-                  else .count += 1
-                  end
-                )
-              | .count
-            ')
+            | jq --arg today "$TODAY" '
+                map(select(
+                  (.conclusion == "success" or .conclusion == "failure" or .conclusion == "timed_out")
+                  and (.createdAt[0:10] != $today)
+                ))
+                | group_by(.createdAt[0:10])
+                | reverse
+                | reduce .[] as $day (
+                    {count: 0, stop: false};
+                    if .stop then .
+                    elif ($day | any(.conclusion == "success")) then .stop = true
+                    else .count += 1
+                    end
+                  )
+                | .count
+              ')
 
           echo "Poprzednie kolejne dni z błędem: ${PREV_FAIL_DAYS}"
 
