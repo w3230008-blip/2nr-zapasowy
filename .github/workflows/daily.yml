@@ -29,6 +29,11 @@ jobs:
       - name: Zainstaluj przeglądarki Playwright
         run: npx playwright install chromium --with-deps
 
+      - name: Test połączenia z mojabramka.pl
+        run: |
+          echo "IP runnera: $(curl -s --max-time 5 https://api.ipify.org || echo brak)"
+          curl -Iv --connect-timeout 10 --max-time 15 https://mojabramka.pl/ || true
+
       - name: Uruchom skrypt
         env:
           HEADLESS: "false"
