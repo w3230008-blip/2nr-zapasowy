@@ -15,15 +15,19 @@ function normalizePolishPhone(raw) {
     return phone;
 }
 
-async function clickFirstVisible(locator, ignoreInsideSiteUI = false, timeout = 800) {
+async function clickFirstVisible(locator, ignoreInsideSiteUI = false, timeout = 800, ignoreAnchorAds = false) {
     const count = await locator.count().catch(() => 0);
     for (let i = 0; i < count; i++) {
         const el = locator.nth(i);
         try {
             if (!(await el.isVisible())) continue;
-            if (ignoreInsideSiteUI) {
-                const isSiteUI = await el.evaluate((node) => Boolean(node.closest('.okno, .karta, header')));
-                if (isSiteUI) continue;
+            if (ignoreInsideSiteUI || ignoreAnchorAds) {
+                const shouldSkip = await el.evaluate((node, opts) => {
+                    if (opts.ignoreInsideSiteUI && node.closest('.okno, .karta, header')) return true;
+                    if (opts.ignoreAnchorAds && node.closest('ins.adsbygoogle[data-anchor-status], .grippy-host')) return true;
+                    return false;
+                }, { ignoreInsideSiteUI, ignoreAnchorAds });
+                if (shouldSkip) continue;
             }
             await el.click({ timeout });
             return true;
@@ -67,6 +71,7 @@ async function dismissAdsAndConsent(page, hideFloatingAdsOnMain = false) {
     }
 
     // 2. Zamykanie nakładek reklamowych na stronie i w ramkach iframe
+    // Bez .grippy-host / "Collapse" / "Zwiń", bo one tylko zwijają i rozwijają dolny pasek Anchor Ad w pętli
     for (const frame of page.frames()) {
         try {
             const url = frame.url();
@@ -74,18 +79,26 @@ async function dismissAdsAndConsent(page, hideFloatingAdsOnMain = false) {
 
             const isMainFrame = frame === page.mainFrame();
 
+            // Pomiń ramki należące do dolnego nieblokującego paska Anchor Ad
+            if (!isMainFrame) {
+                const insideAnchor = await frame.frameElement()
+                    .then((handle) => handle.evaluate((el) => Boolean(el.closest('ins.adsbygoogle[data-anchor-status], .grippy-host'))))
+                    .catch(() => false);
+                if (insideAnchor) continue;
+            }
+
             const adSpecificClose = frame.locator(
-                '#dismiss-button-element > div, #dismiss-button-element, #dismiss-button, [id^="dismiss-button"], [aria-label*="Zamknij reklam" i], [aria-label*="Close ad" i], [aria-label="Zamknij" i], [aria-label="Close" i], [title*="Zamknij" i], [title*="Close" i], [aria-label*="Collapse" i], [aria-label*="Zwiń" i], .grippy-host'
+                '#dismiss-button-element > div, #dismiss-button-element, #dismiss-button, [id^="dismiss-button"], [aria-label*="Zamknij reklam" i], [aria-label*="Close ad" i], [aria-label="Zamknij" i], [aria-label="Close" i], [title*="Zamknij" i], [title*="Close" i]'
             );
-            if (await clickFirstVisible(adSpecificClose, isMainFrame)) {
-                console.log('[Runner] Zamknięto/zwinięto reklamę (przycisk zamknięcia)');
+            if (await clickFirstVisible(adSpecificClose, isMainFrame, 800, true)) {
+                console.log('[Runner] Zamknięto reklamę (przycisk zamknięcia)');
                 closedAny = true;
                 await sleep(300);
                 continue;
             }
 
             const textClose = frame.getByText(/^(Zamknij|X|×|✕)$/i);
-            if (await clickFirstVisible(textClose, isMainFrame)) {
+            if (await clickFirstVisible(textClose, isMainFrame, 800, true)) {
                 console.log('[Runner] Zamknięto reklamę ("Zamknij" / "X")');
                 closedAny = true;
                 await sleep(300);
@@ -302,9 +315,11 @@ async function tryClickOfferwall(adPage) {
 async function handleAdVerificationPage(adPage, mainPage, timeout = 90000) {
     const startedAt = Date.now();
     const deadline = startedAt + timeout;
+    const MAX_BLOCKING_CLOSES = 3;
     let lastOfferwallClick = 0;
     let loggedCountdownDone = false;
     let closedAdAt = 0;
+    let blockingCloseCount = 0;
 
     console.log('[Runner] Oczekiwanie na przejście weryfikacji reklamowej...');
 
@@ -331,9 +346,16 @@ async function handleAdVerificationPage(adPage, mainPage, timeout = 90000) {
         }
 
         // 2. Zgody cookies i zamykanie reklamy (po zakończeniu ewentualnego odliczania nagrody)
+        // Resetuj opóźnienie closedAdAt tylko gdy zamknięto faktycznie blokującą nakładkę (np. winietę / Offerwall)
+        const hadBlockingAd = await hasBlockingAdOverlay(adPage);
         if (await dismissAdsAndConsent(adPage, false)) {
-            closedAdAt = Date.now();
-            console.log('[Runner] Zamknięto reklamę — odczekuję przed powrotem...');
+            if (hadBlockingAd && blockingCloseCount < MAX_BLOCKING_CLOSES) {
+                blockingCloseCount++;
+                closedAdAt = Date.now();
+                console.log(`[Runner] Zamknięto blokującą reklamę (${blockingCloseCount}/${MAX_BLOCKING_CLOSES}) — odczekuję przed powrotem...`);
+            } else {
+                console.log('[Runner] Zamknięto drobny element reklamowy (nie blokuje powrotu).');
+            }
         }
 
         // 3. Jeśli nadal wisi nakładka reklamowa / okno Offerwall, NIE klikaj jeszcze #powrot
@@ -345,9 +367,10 @@ async function handleAdVerificationPage(adPage, mainPage, timeout = 90000) {
         // 4. Sprawdź czy trwa jeszcze odliczanie "Poczekaj X s" na reklama.php
         const adText = await adPage.evaluate(() => document.body?.innerText || '').catch(() => '');
         const countdownMatch = adText.match(/Poczekaj\s+(\d+)\s*s/i);
+        const isReadyText = /Gotowe\.\s*Wr[óo][ćc] do bramki/i.test(adText);
         const elapsed = Date.now() - startedAt;
 
-        if (countdownMatch && elapsed < 12000) {
+        if (countdownMatch && !isReadyText && elapsed < 12000) {
             await sleep(500);
             continue;
         }
@@ -357,7 +380,7 @@ async function handleAdVerificationPage(adPage, mainPage, timeout = 90000) {
             console.log('[Runner] Odliczanie na karcie reklamy zakończone. Tekst:', adText.replace(/\s+/g, ' ').trim().slice(0, 220));
         }
 
-        // 5. Po kliknięciu "Zamknij" odczekaj min. 5 s przed kliknięciem #powrot
+        // 5. Po zamknięciu blokującej reklamy odczekaj min. 5 s przed kliknięciem #powrot
         if (closedAdAt > 0 && Date.now() - closedAdAt < 5000) {
             await sleep(500);
             continue;
@@ -382,12 +405,16 @@ async function handleAdVerificationPage(adPage, mainPage, timeout = 90000) {
                     await sleep(DELAY);
                     return;
                 }
+                const hadBlockingAdAfterPowrot = await hasBlockingAdOverlay(adPage);
                 if (await dismissAdsAndConsent(adPage, false)) {
-                    closedAdAfterPowrot = true;
-                    closedAdAt = Date.now();
-                    console.log('[Runner] Zamknięto reklamę po kliknięciu #powrot — odczekuję i sprawdzam powrót...');
-                    await sleep(3000);
-                    break;
+                    if (hadBlockingAdAfterPowrot && blockingCloseCount < MAX_BLOCKING_CLOSES) {
+                        blockingCloseCount++;
+                        closedAdAfterPowrot = true;
+                        closedAdAt = Date.now();
+                        console.log('[Runner] Zamknięto blokującą reklamę po kliknięciu #powrot — odczekuję i sprawdzam powrót...');
+                        await sleep(3000);
+                        break;
+                    }
                 }
                 await sleep(400);
             }
